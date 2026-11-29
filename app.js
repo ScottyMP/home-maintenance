@@ -1,52 +1,5 @@
 // ==========================================
-// 1. HOUSEHOLD PIN CONFIGURATION
-// ==========================================
-const HOUSEHOLD_PIN = "1989";
-
-function initPinLock() {
-  const overlay = document.getElementById('pinOverlay');
-  const input = document.getElementById('pinInput');
-  const errorMsg = document.getElementById('pinError');
-  const rememberCheck = document.getElementById('rememberPinCheck');
-
-  if (!overlay || !input) return;
-
-  if (localStorage.getItem('homehub_pin_unlocked') === 'true') {
-    overlay.classList.add('hidden');
-    return;
-  }
-
-  overlay.classList.remove('hidden');
-  input.focus();
-
-  input.addEventListener('input', () => {
-    errorMsg.classList.add('hidden');
-    if (input.value.length === 4) {
-      if (input.value === HOUSEHOLD_PIN) {
-        if (rememberCheck.checked) {
-          localStorage.setItem('homehub_pin_unlocked', 'true');
-        }
-        overlay.classList.add('hidden');
-        input.value = '';
-      } else {
-        errorMsg.classList.remove('hidden');
-        input.value = '';
-      }
-    }
-  });
-}
-
-window.lockAppNow = function() {
-  localStorage.removeItem('homehub_pin_unlocked');
-  const overlay = document.getElementById('pinOverlay');
-  if (overlay) {
-    overlay.classList.remove('hidden');
-    document.getElementById('pinInput')?.focus();
-  }
-};
-
-// ==========================================
-// 2. FIREBASE INITIALIZATION
+// 1. FIREBASE INITIALIZATION
 // ==========================================
 const firebaseConfig = {
   apiKey: "AIzaSyB2-e5VYWXTY3g5mtfIP8ivEDOvi8mZmys",
@@ -62,6 +15,7 @@ if (!firebase.apps.length) {
 }
 
 const db = firebase.firestore();
+const auth = firebase.auth();
 
 // Application State
 let activeTasks = [];
@@ -72,28 +26,152 @@ let html5QrCode = null;
 let currentTaskFilter = 'ALL';
 let currentHistoryFilter = 'ALL';
 
+// Firestore listener unsubscribe handles
+let unsubTasks = null;
+let unsubInventory = null;
+let unsubLogs = null;
+
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js'));
 }
 
-// 3. REAL-TIME DATA LISTENERS
-db.collection('maintenance_tasks').onSnapshot((snapshot) => {
-  activeTasks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-  renderTasks();
-  updateLinkedInventoryDropdown();
-});
+// ==========================================
+// 2. GOOGLE AUTHENTICATION & ACCESS CONTROL
+// ==========================================
+function setConnectionBadge(status) {
+  const badge = document.getElementById('connectionStatus');
+  if (!badge) return;
 
-db.collection('inventory_items').onSnapshot((snapshot) => {
-  inventoryItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+  if (status === 'live') {
+    badge.className = 'flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-xs font-semibold';
+    badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span> Live Sync';
+  } else if (status === 'denied') {
+    badge.className = 'flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-500/10 text-rose-400 text-xs font-semibold';
+    badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-rose-400"></span> Access Denied';
+  } else {
+    badge.className = 'flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-800 text-slate-400 text-xs font-semibold';
+    badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-slate-500"></span> Locked';
+  }
+}
+
+function showAuthOverlay(subtitleText, errorText = null, showSwitchBtn = false) {
+  const overlay = document.getElementById('authOverlay');
+  const subtitle = document.getElementById('authSubtitle');
+  const actions = document.getElementById('authActions');
+  const errorBox = document.getElementById('authError');
+  const signInBtn = document.getElementById('btnGoogleSignIn');
+  const switchBtn = document.getElementById('btnAuthSwitch');
+
+  if (!overlay) return;
+  overlay.classList.remove('hidden');
+  if (subtitle) subtitle.innerText = subtitleText;
+  if (actions) actions.classList.remove('hidden');
+
+  if (errorText && errorBox) {
+    errorBox.innerText = errorText;
+    errorBox.classList.remove('hidden');
+  } else if (errorBox) {
+    errorBox.classList.add('hidden');
+  }
+
+  if (showSwitchBtn) {
+    signInBtn?.classList.add('hidden');
+    switchBtn?.classList.remove('hidden');
+  } else {
+    signInBtn?.classList.remove('hidden');
+    switchBtn?.classList.add('hidden');
+  }
+}
+
+function hideAuthOverlay() {
+  document.getElementById('authOverlay')?.classList.add('hidden');
+}
+
+window.signInWithGoogle = async function() {
+  const errorBox = document.getElementById('authError');
+  errorBox?.classList.add('hidden');
+
+  const provider = new firebase.auth.GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+
+  try {
+    await auth.signInWithPopup(provider);
+  } catch (err) {
+    if (err.code === 'auth/popup-closed-by-user') return;
+    showAuthOverlay('Sign in with an authorized household Google account', 'Sign-in failed: ' + err.message, false);
+  }
+};
+
+window.signOutUser = async function() {
+  await auth.signOut();
+};
+
+// ==========================================
+// 3. REAL-TIME DATA LISTENERS (AUTH-GATED)
+// ==========================================
+function stopListeners() {
+  if (unsubTasks) { unsubTasks(); unsubTasks = null; }
+  if (unsubInventory) { unsubInventory(); unsubInventory = null; }
+  if (unsubLogs) { unsubLogs(); unsubLogs = null; }
+
+  activeTasks = [];
+  inventoryItems = [];
+  maintenanceLogs = [];
+  renderTasks();
   renderInventory();
-  renderTasks();
-  updateLinkedInventoryDropdown();
-});
-
-db.collection('task_logs').onSnapshot((snapshot) => {
-  maintenanceLogs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
   renderHistory();
-  renderTasks();
+}
+
+function handleFirestoreError(err) {
+  console.error('Firestore listener error:', err);
+  if (err.code === 'permission-denied') {
+    const email = auth.currentUser?.email || 'this account';
+    stopListeners();
+    setConnectionBadge('denied');
+    showAuthOverlay(
+      'Private household access only',
+      `Access denied for ${email}. Sign in with an authorized account or check your Firestore security rules.`,
+      true
+    );
+  }
+}
+
+function startListeners() {
+  stopListeners();
+
+  unsubTasks = db.collection('maintenance_tasks').onSnapshot((snapshot) => {
+    activeTasks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    setConnectionBadge('live');
+    renderTasks();
+    updateLinkedInventoryDropdown();
+  }, handleFirestoreError);
+
+  unsubInventory = db.collection('inventory_items').onSnapshot((snapshot) => {
+    inventoryItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    renderInventory();
+    renderTasks();
+    updateLinkedInventoryDropdown();
+  }, handleFirestoreError);
+
+  unsubLogs = db.collection('task_logs').onSnapshot((snapshot) => {
+    maintenanceLogs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    renderHistory();
+    renderTasks();
+  }, handleFirestoreError);
+}
+
+auth.onAuthStateChanged((user) => {
+  const emailSpan = document.getElementById('signedInEmail');
+  if (user) {
+    if (emailSpan) emailSpan.innerText = user.email || 'Authorized User';
+    hideAuthOverlay();
+    startListeners();
+  } else {
+    if (emailSpan) emailSpan.innerText = '—';
+    stopListeners();
+    setConnectionBadge('locked');
+    showAuthOverlay('Sign in with an authorized household Google account', null, false);
+  }
 });
 
 // 4. UI RENDERING: MAINTENANCE CYCLES (WITH FILTER CHIPS)
@@ -103,7 +181,6 @@ function renderTasks() {
   const filterBox = document.getElementById('taskFilterContainer');
   if (!container) return;
 
-  // Render Filter Chips dynamically based on actual tasks in database
   if (filterBox) {
     const assets = ['ALL', ...new Set(activeTasks.map(t => t.assetName).filter(Boolean))];
     filterBox.innerHTML = assets.map(asset => `
@@ -482,7 +559,7 @@ window.setTaskInterval = function(days) {
 };
 
 window.cloneCurrentTask = function() {
-  document.getElementById('editTaskId').value = ''; // Clears ID so it saves as a new task
+  document.getElementById('editTaskId').value = '';
   document.getElementById('taskTitleInput').value += ' (Copy)';
   document.getElementById('taskDrawerTitle').innerText = 'Duplicate Task';
   document.getElementById('btnDeleteTask').classList.add('hidden');
@@ -635,7 +712,6 @@ window.openCompleteModal = function(taskId) {
   document.getElementById('modalTaskTitle').innerText = selectedTask.title;
   document.getElementById('modalAssetSub').innerText = selectedTask.assetName;
 
-  // Default to today
   setServiceDate('today');
 
   const notice = document.getElementById('modalConsumableNotice');
@@ -927,8 +1003,4 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
 });
 
 // 15. INITIALIZATION
-renderTasks();
-renderInventory();
-renderHistory();
 lucide.createIcons();
-initPinLock();
