@@ -78,6 +78,55 @@
       </div>
     </section>
 
+    <!-- VIEW 1B: CALENDAR -->
+    <section id="viewCalendar" class="space-y-4 hidden">
+      <div class="flex items-center justify-between">
+        <div>
+          <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-400">Maintenance Calendar</h2>
+          <span class="text-xs text-slate-500">No Fri/Sat tasks — pushed to Sunday</span>
+        </div>
+        <button onclick="calendarGoToday()" class="px-3 py-1.5 bg-slate-800 border border-slate-700 hover:border-slate-600 active:scale-95 text-slate-200 text-xs font-semibold rounded-xl transition">
+          Today
+        </button>
+      </div>
+
+      <div class="bg-slate-800/80 border border-slate-700 rounded-2xl p-4 space-y-3 shadow-sm">
+        <div class="flex items-center justify-between">
+          <button onclick="calendarChangeMonth(-1)" class="w-8 h-8 rounded-xl bg-slate-900 border border-slate-700 hover:border-slate-600 text-slate-300 flex items-center justify-center active:scale-90 transition" aria-label="Previous month">
+            <i data-lucide="chevron-left" class="w-4 h-4"></i>
+          </button>
+          <h3 id="calendarMonthLabel" class="font-bold text-white text-sm tracking-tight">—</h3>
+          <button onclick="calendarChangeMonth(1)" class="w-8 h-8 rounded-xl bg-slate-900 border border-slate-700 hover:border-slate-600 text-slate-300 flex items-center justify-center active:scale-90 transition" aria-label="Next month">
+            <i data-lucide="chevron-right" class="w-4 h-4"></i>
+          </button>
+        </div>
+
+        <div class="grid grid-cols-7 gap-1 text-center text-[10px] font-bold uppercase tracking-wider">
+          <div class="text-slate-400 py-1">Sun</div>
+          <div class="text-slate-400 py-1">Mon</div>
+          <div class="text-slate-400 py-1">Tue</div>
+          <div class="text-slate-400 py-1">Wed</div>
+          <div class="text-slate-400 py-1">Thu</div>
+          <div class="text-slate-600 py-1">Fri</div>
+          <div class="text-slate-600 py-1">Sat</div>
+        </div>
+
+        <div id="calendarGrid" class="grid grid-cols-7 gap-1"></div>
+
+        <div class="pt-2 border-t border-slate-700/50 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-[10px] text-slate-400">
+          <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-rose-400"></span> Due</span>
+          <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-amber-400"></span> Soon</span>
+          <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-sky-400"></span> Scheduled</span>
+          <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-sky-400/40 ring-1 ring-sky-400/60"></span> Projected</span>
+          <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400"></span> Logged</span>
+        </div>
+      </div>
+
+      <div id="calendarDayDetails" class="space-y-2.5"></div>
+
+      <div id="calendarMonthList" class="space-y-2.5"></div>
+    </section>
+
     <!-- VIEW 2: SPARES -->
     <section id="viewInventory" class="space-y-4 hidden">
       <div class="flex items-center justify-between">
@@ -198,12 +247,14 @@
       <div>
         <label class="block text-xs font-semibold text-slate-300 mb-1">Next Due Date</label>
         <input type="date" id="taskNextDueInput" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white">
+        <p id="taskDueDateShiftHint" class="hidden text-[11px] text-amber-400 mt-1"></p>
       </div>
 
       <div>
         <label class="block text-xs font-semibold text-slate-300 mb-1">Linked Spare Part (Optional)</label>
         <select id="taskLinkedInventorySelect" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white">
           <option value="">No part required</option>
+          <option value="__CREATE_NEW__">+ Create new spare part...</option>
         </select>
       </div>
 
@@ -221,7 +272,7 @@
   </div>
 
   <!-- BOTTOM SHEET 2: INVENTORY DRAWER -->
-  <div id="inventoryDrawer" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-end justify-center hidden">
+  <div id="inventoryDrawer" class="fixed inset-0 bg-black/80 backdrop-blur-sm z-[60] flex items-end justify-center hidden">
     <div class="bg-slate-800 border-t border-slate-700 w-full max-w-md rounded-t-3xl p-5 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto pb-10">
       <div class="flex justify-between items-center pb-2 border-b border-slate-700/60">
         <h3 id="inventoryDrawerTitle" class="font-bold text-white text-base">New Spare Part</h3>
@@ -335,11 +386,15 @@
     <p class="text-slate-400 text-xs mt-3">Tap anywhere to close</p>
   </div>
 
-  <!-- 5-TAB NAVIGATION -->
-  <nav class="fixed bottom-0 left-0 right-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 px-4 py-2 flex justify-between items-center z-40 max-w-md mx-auto">
+  <!-- 6-TAB NAVIGATION -->
+  <nav class="fixed bottom-0 left-0 right-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 px-2 py-2 grid grid-cols-6 items-center z-40 max-w-md mx-auto">
     <button onclick="switchTab('tasks')" id="tabBtn-tasks" class="flex flex-col items-center gap-1 text-sky-400">
       <i data-lucide="check-circle-2" class="w-5 h-5"></i>
       <span class="text-[10px] font-semibold">Cycles</span>
+    </button>
+    <button onclick="switchTab('calendar')" id="tabBtn-calendar" class="flex flex-col items-center gap-1 text-slate-400">
+      <i data-lucide="calendar" class="w-5 h-5"></i>
+      <span class="text-[10px] font-semibold">Calendar</span>
     </button>
     <button onclick="switchTab('inventory')" id="tabBtn-inventory" class="flex flex-col items-center gap-1 text-slate-400">
       <i data-lucide="package" class="w-5 h-5"></i>

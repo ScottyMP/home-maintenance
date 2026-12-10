@@ -26,6 +26,14 @@ let html5QrCode = null;
 let currentTaskFilter = 'ALL';
 let currentHistoryFilter = 'ALL';
 
+// Calendar & Inline Part Creation State
+let calendarViewYear = new Date().getFullYear();
+let calendarViewMonth = new Date().getMonth();
+let calendarSelectedDate = '';
+let previousLinkedInventoryId = '';
+let isCreatingPartFromTaskDrawer = false;
+let pendingLinkedInventoryId = null;
+
 // Firestore listener unsubscribe handles
 let unsubTasks = null;
 let unsubInventory = null;
@@ -34,6 +42,73 @@ let unsubLogs = null;
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js'));
 }
+
+// ==========================================
+// DATE & FORMATTING HELPERS (NO FRI/SAT RULE)
+// ==========================================
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function toDateStr(input) {
+  if (!input) {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  }
+  if (typeof input === 'string') {
+    const match = input.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match) return match[1];
+    const parsed = new Date(input);
+    if (!isNaN(parsed)) {
+      return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
+    }
+  }
+  if (input instanceof Date && !isNaN(input)) {
+    return `${input.getFullYear()}-${String(input.getMonth() + 1).padStart(2, '0')}-${String(input.getDate()).padStart(2, '0')}`;
+  }
+  return toDateStr(null);
+}
+
+function parseLocalDate(dateInput) {
+  const [y, m, d] = toDateStr(dateInput).split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+// Ensure no task lands on Friday (5) or Saturday (6); push both to the Sunday after
+function avoidFriSat(dateInput) {
+  const d = parseLocalDate(dateInput);
+  const day = d.getDay();
+  if (day === 5) {
+    d.setDate(d.getDate() + 2);
+  } else if (day === 6) {
+    d.setDate(d.getDate() + 1);
+  }
+  return toDateStr(d);
+}
+
+function addDaysAvoidingFriSat(baseDateInput, days) {
+  const d = parseLocalDate(baseDateInput);
+  d.setDate(d.getDate() + days);
+  return avoidFriSat(d);
+}
+
+function dateStrToFirestoreISO(dateInput) {
+  return `${avoidFriSat(dateInput)}T00:00:00.000Z`;
+}
+
+function diffCalendarDays(targetDateInput) {
+  const now = new Date();
+  const todayLocal = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const targetLocal = parseLocalDate(avoidFriSat(targetDateInput));
+  return Math.round((targetLocal - todayLocal) / (1000 * 60 * 60 * 24));
+}
+
+calendarSelectedDate = toDateStr(new Date());
 
 // ==========================================
 // 2. GOOGLE AUTHENTICATION & ACCESS CONTROL
@@ -118,6 +193,7 @@ function stopListeners() {
   inventoryItems = [];
   maintenanceLogs = [];
   renderTasks();
+  renderCalendar();
   renderInventory();
   renderHistory();
 }
@@ -143,6 +219,7 @@ function startListeners() {
     activeTasks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     setConnectionBadge('live');
     renderTasks();
+    renderCalendar();
     updateLinkedInventoryDropdown();
   }, handleFirestoreError);
 
@@ -150,6 +227,7 @@ function startListeners() {
     inventoryItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     renderInventory();
     renderTasks();
+    renderCalendar();
     updateLinkedInventoryDropdown();
   }, handleFirestoreError);
 
@@ -157,6 +235,7 @@ function startListeners() {
     maintenanceLogs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
     renderHistory();
     renderTasks();
+    renderCalendar();
   }, handleFirestoreError);
 }
 
@@ -208,13 +287,11 @@ function renderTasks() {
     return;
   }
 
-  const now = new Date();
   if (countBadge) countBadge.innerText = `${activeTasks.length} Active`;
-  const sorted = [...filtered].sort((a, b) => new Date(a.nextDueDate) - new Date(b.nextDueDate));
+  const sorted = [...filtered].sort((a, b) => avoidFriSat(a.nextDueDate).localeCompare(avoidFriSat(b.nextDueDate)));
 
   container.innerHTML = sorted.map(task => {
-    const nextDue = new Date(task.nextDueDate);
-    const diffDays = Math.round((nextDue - now) / (1000 * 60 * 60 * 24));
+    const diffDays = diffCalendarDays(task.nextDueDate);
     
     let badge = `<span class="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">In ${diffDays}d</span>`;
     if (diffDays <= 0) {
@@ -279,6 +356,291 @@ function renderTasks() {
 window.filterTasks = function(asset) {
   currentTaskFilter = asset;
   renderTasks();
+};
+
+// 4B. UI RENDERING: MAINTENANCE CALENDAR
+function getCalendarMonthEvents(year, month) {
+  const monthStart = new Date(year, month, 1);
+  const monthEnd = new Date(year, month + 1, 0);
+  const startStr = toDateStr(monthStart);
+  const endStr = toDateStr(monthEnd);
+
+  const eventsByDate = {};
+  const addEvent = (dateStr, ev) => {
+    if (!eventsByDate[dateStr]) eventsByDate[dateStr] = [];
+    eventsByDate[dateStr].push(ev);
+  };
+
+  activeTasks.forEach(task => {
+    const dueStr = avoidFriSat(task.nextDueDate);
+    if (dueStr >= startStr && dueStr <= endStr) {
+      addEvent(dueStr, { type: 'due', dateStr: dueStr, task });
+    }
+
+    const interval = Math.max(1, parseInt(task.intervalDays, 10) || 30);
+    let cursor = dueStr;
+    let guard = 0;
+    while (cursor < endStr && guard < 400) {
+      const next = addDaysAvoidingFriSat(cursor, interval);
+      if (next <= cursor) break;
+      cursor = next;
+      if (cursor >= startStr && cursor <= endStr) {
+        addEvent(cursor, { type: 'projected', dateStr: cursor, task });
+      }
+      guard++;
+    }
+  });
+
+  maintenanceLogs.forEach(log => {
+    if (!log.completedDate) return;
+    const logStr = toDateStr(log.completedDate);
+    if (logStr >= startStr && logStr <= endStr) {
+      addEvent(logStr, { type: 'logged', dateStr: logStr, log });
+    }
+  });
+
+  return eventsByDate;
+}
+
+function renderCalendar() {
+  const grid = document.getElementById('calendarGrid');
+  const label = document.getElementById('calendarMonthLabel');
+  const dayDetails = document.getElementById('calendarDayDetails');
+  const monthList = document.getElementById('calendarMonthList');
+  if (!grid || !label) return;
+
+  const todayStr = toDateStr(new Date());
+  const firstOfMonth = new Date(calendarViewYear, calendarViewMonth, 1);
+  const daysInMonth = new Date(calendarViewYear, calendarViewMonth + 1, 0).getDate();
+  const startWeekday = firstOfMonth.getDay();
+
+  label.innerText = firstOfMonth.toLocaleDateString('en-CA', { month: 'long', year: 'numeric' });
+
+  const eventsByDate = getCalendarMonthEvents(calendarViewYear, calendarViewMonth);
+
+  // Build grid cells
+  let cellsHtml = '';
+  for (let i = 0; i < startWeekday; i++) {
+    cellsHtml += `<div class="h-11 rounded-xl"></div>`;
+  }
+
+  for (let day = 1; day <= daysInMonth; day++) {
+    const cellDate = new Date(calendarViewYear, calendarViewMonth, day);
+    const dateStr = toDateStr(cellDate);
+    const weekday = cellDate.getDay();
+    const isFriSat = weekday === 5 || weekday === 6;
+    const isToday = dateStr === todayStr;
+    const isSelected = dateStr === calendarSelectedDate;
+    const dayEvents = eventsByDate[dateStr] || [];
+
+    const hasOverdue = dayEvents.some(e => e.type === 'due' && diffCalendarDays(e.dateStr) <= 0);
+    const hasSoon = dayEvents.some(e => e.type === 'due' && diffCalendarDays(e.dateStr) > 0 && diffCalendarDays(e.dateStr) <= 14);
+    const hasScheduled = dayEvents.some(e => e.type === 'due' && diffCalendarDays(e.dateStr) > 14);
+    const hasProjected = dayEvents.some(e => e.type === 'projected');
+    const hasLogged = dayEvents.some(e => e.type === 'logged');
+
+    let dotsHtml = '';
+    if (hasOverdue) dotsHtml += `<span class="w-1.5 h-1.5 rounded-full bg-rose-400"></span>`;
+    if (hasSoon) dotsHtml += `<span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>`;
+    if (hasScheduled) dotsHtml += `<span class="w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-white' : 'bg-sky-400'}"></span>`;
+    if (hasProjected && !hasScheduled && !hasSoon && !hasOverdue) {
+      dotsHtml += `<span class="w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-sky-200' : 'bg-sky-400/50 ring-1 ring-sky-400/70'}"></span>`;
+    } else if (hasProjected) {
+      dotsHtml += `<span class="w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-sky-200' : 'bg-sky-400/50'}"></span>`;
+    }
+    if (hasLogged) dotsHtml += `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>`;
+
+    let cellClasses = 'h-11 rounded-xl flex flex-col items-center justify-center gap-0.5 text-xs transition active:scale-95 ';
+    if (isSelected) {
+      cellClasses += 'bg-sky-600 text-white font-bold shadow-sm';
+    } else if (isFriSat) {
+      cellClasses += 'bg-slate-900/35 text-slate-600 hover:bg-slate-800/70';
+    } else {
+      cellClasses += 'bg-slate-900/70 text-slate-200 hover:bg-slate-700/70 font-medium';
+    }
+    if (isToday && !isSelected) {
+      cellClasses += ' ring-1 ring-sky-500 text-sky-300 font-bold';
+    }
+
+    cellsHtml += `
+      <button type="button" onclick="selectCalendarDate('${dateStr}')" class="${cellClasses}">
+        <span class="leading-none">${day}</span>
+        <span class="flex items-center justify-center gap-0.5 h-1.5">${dotsHtml}</span>
+      </button>
+    `;
+  }
+
+  grid.innerHTML = cellsHtml;
+
+  // Render Selected Day Details
+  if (dayDetails) {
+    const selDateObj = parseLocalDate(calendarSelectedDate);
+    const selLabel = selDateObj.toLocaleDateString('en-CA', {
+      weekday: 'long', month: 'short', day: 'numeric', year: 'numeric'
+    });
+    const selEvents = eventsByDate[calendarSelectedDate] || [];
+    const selDay = selDateObj.getDay();
+    const isSelFriSat = selDay === 5 || selDay === 6;
+
+    const eventCardsHtml = selEvents.length > 0 ? selEvents.map(ev => {
+      if (ev.type === 'due' || ev.type === 'projected') {
+        const task = ev.task;
+        const isProjected = ev.type === 'projected';
+        const diffDays = diffCalendarDays(ev.dateStr);
+        let badge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30">Scheduled</span>`;
+        if (isProjected) {
+          badge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-700/80 text-sky-300 border border-sky-500/30">Projected</span>`;
+        } else if (diffDays <= 0) {
+          badge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30">DUE NOW</span>`;
+        } else if (diffDays <= 14) {
+          badge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30">In ${diffDays}d</span>`;
+        }
+
+        const linkedItem = inventoryItems.find(i => i.id === task.linkedInventoryId);
+        const partLine = linkedItem
+          ? `<p class="text-[11px] text-slate-400 mt-1">Part: ${escapeHtml(linkedItem.name)} (${linkedItem.qtyOnHand} on hand)</p>`
+          : '';
+
+        return `
+          <div class="bg-slate-800/80 border ${isProjected ? 'border-slate-700/60 border-dashed' : 'border-slate-700'} rounded-2xl p-3.5 space-y-2">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0 flex-1">
+                <span class="text-[10px] font-bold text-sky-400 uppercase tracking-wide">${escapeHtml(task.assetName || 'General')}</span>
+                <h4 class="font-bold text-white text-sm leading-snug">${escapeHtml(task.title)}</h4>
+                ${partLine}
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                ${badge}
+                <button onclick="openTaskDrawer('${task.id}')" class="p-1.5 text-slate-400 hover:text-white rounded-lg bg-slate-700/50" aria-label="Edit task">
+                  <i data-lucide="pencil" class="w-3.5 h-3.5"></i>
+                </button>
+              </div>
+            </div>
+            <div class="flex items-center justify-between pt-2 border-t border-slate-700/40 text-xs">
+              <span class="text-[11px] text-slate-500">Every ${task.intervalDays || 30}d</span>
+              ${isProjected
+                ? `<span class="text-[11px] text-slate-500">Future cycle repeat</span>`
+                : `<button onclick="openCompleteModal('${task.id}')" class="px-3 py-1 bg-sky-600 hover:bg-sky-500 active:scale-95 rounded-lg text-white font-bold text-xs flex items-center gap-1 transition">
+                    <i data-lucide="check" class="w-3.5 h-3.5"></i> Log Service
+                  </button>`
+              }
+            </div>
+          </div>
+        `;
+      }
+
+      const log = ev.log;
+      return `
+        <div class="bg-slate-800/60 border border-emerald-500/30 rounded-2xl p-3.5 space-y-1">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">
+              <span class="text-[10px] font-bold text-emerald-400 uppercase tracking-wide">${escapeHtml(log.assetName || 'Equipment')}</span>
+              <h4 class="font-bold text-white text-sm leading-snug">${escapeHtml(log.taskTitle)}</h4>
+            </div>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 shrink-0">Logged</span>
+          </div>
+          ${log.notes ? `<p class="text-xs text-slate-400">${escapeHtml(log.notes)}</p>` : ''}
+        </div>
+      `;
+    }).join('') : `
+      <div class="bg-slate-800/40 border border-slate-800 rounded-2xl p-4 text-center">
+        <p class="text-xs text-slate-400">
+          ${isSelFriSat
+            ? 'Fridays & Saturdays stay clear — any tasks landing here automatically shift to Sunday.'
+            : 'No maintenance tasks scheduled for this date.'}
+        </p>
+      </div>
+    `;
+
+    dayDetails.innerHTML = `
+      <div class="flex items-center justify-between">
+        <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400">${escapeHtml(selLabel)}</h3>
+        <button onclick="openTaskDrawer(null, '${calendarSelectedDate}')" class="px-2.5 py-1 bg-sky-600 hover:bg-sky-500 active:scale-95 text-white text-[11px] font-bold rounded-lg flex items-center gap-1 transition">
+          <i data-lucide="plus" class="w-3.5 h-3.5"></i> Add Task
+        </button>
+      </div>
+      ${eventCardsHtml}
+    `;
+  }
+
+  // Render Month Schedule Summary
+  if (monthList) {
+    const scheduledEvents = Object.keys(eventsByDate)
+      .sort()
+      .flatMap(dateStr => eventsByDate[dateStr].filter(e => e.type === 'due' || e.type === 'projected'));
+
+    if (scheduledEvents.length === 0) {
+      monthList.innerHTML = `
+        <div class="pt-1">
+          <h3 class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">This Month's Schedule</h3>
+          <p class="text-xs text-slate-500 bg-slate-800/30 border border-slate-800 rounded-xl p-3 text-center">No tasks scheduled in this month.</p>
+        </div>
+      `;
+    } else {
+      monthList.innerHTML = `
+        <div class="pt-1 space-y-2">
+          <h3 class="text-xs font-bold uppercase tracking-wider text-slate-500">This Month's Schedule (${scheduledEvents.length})</h3>
+          <div class="space-y-1.5">
+            ${scheduledEvents.map(ev => {
+              const dObj = parseLocalDate(ev.dateStr);
+              const shortDate = dObj.toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric' });
+              const isProj = ev.type === 'projected';
+              return `
+                <button type="button" onclick="selectCalendarDate('${ev.dateStr}')"
+                  class="w-full text-left bg-slate-800/60 hover:bg-slate-800 border border-slate-700/70 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2 transition">
+                  <div class="min-w-0 flex-1">
+                    <p class="text-xs font-bold text-white truncate">${escapeHtml(ev.task.title)}</p>
+                    <p class="text-[11px] text-slate-400 truncate">${escapeHtml(ev.task.assetName || 'General')}</p>
+                  </div>
+                  <div class="text-right shrink-0">
+                    <span class="text-[11px] font-semibold ${isProj ? 'text-slate-400' : 'text-sky-400'}">${escapeHtml(shortDate)}</span>
+                    ${isProj ? `<span class="block text-[9px] text-slate-500 uppercase">Projected</span>` : ''}
+                  </div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  lucide.createIcons();
+}
+
+window.calendarChangeMonth = function(delta) {
+  const next = new Date(calendarViewYear, calendarViewMonth + delta, 1);
+  calendarViewYear = next.getFullYear();
+  calendarViewMonth = next.getMonth();
+
+  // Keep selected date within the newly displayed month (pick first scheduled day, or 1st)
+  const eventsByDate = getCalendarMonthEvents(calendarViewYear, calendarViewMonth);
+  const datesWithEvents = Object.keys(eventsByDate).sort();
+  const todayStr = toDateStr(new Date());
+  if (todayStr.startsWith(`${calendarViewYear}-${String(calendarViewMonth + 1).padStart(2, '0')}`)) {
+    calendarSelectedDate = todayStr;
+  } else if (datesWithEvents.length > 0) {
+    calendarSelectedDate = datesWithEvents[0];
+  } else {
+    calendarSelectedDate = toDateStr(next);
+  }
+  renderCalendar();
+};
+
+window.calendarGoToday = function() {
+  const now = new Date();
+  calendarViewYear = now.getFullYear();
+  calendarViewMonth = now.getMonth();
+  calendarSelectedDate = toDateStr(now);
+  renderCalendar();
+};
+
+window.selectCalendarDate = function(dateStr) {
+  calendarSelectedDate = toDateStr(dateStr);
+  const d = parseLocalDate(calendarSelectedDate);
+  calendarViewYear = d.getFullYear();
+  calendarViewMonth = d.getMonth();
+  renderCalendar();
 };
 
 // 5. UI RENDERING: SERVICE PROOF LEDGER (VAULT)
@@ -503,12 +865,28 @@ window.adjustInventory = async function(id, delta) {
 };
 
 // 8. TASK DRAWER (ADD / EDIT / DUPLICATE)
-window.openTaskDrawer = function(taskId = null) {
+function showTaskDueDateShiftHint(rawDateStr, adjustedDateStr) {
+  const hint = document.getElementById('taskDueDateShiftHint');
+  if (!hint) return;
+  if (rawDateStr && adjustedDateStr && toDateStr(rawDateStr) !== adjustedDateStr) {
+    const sunLabel = parseLocalDate(adjustedDateStr).toLocaleDateString('en-CA', {
+      weekday: 'short', month: 'short', day: 'numeric'
+    });
+    hint.innerText = `Friday/Saturday tasks move to Sunday (${sunLabel}).`;
+    hint.classList.remove('hidden');
+  } else {
+    hint.innerText = '';
+    hint.classList.add('hidden');
+  }
+}
+
+window.openTaskDrawer = function(taskId = null, presetDate = null) {
   const drawer = document.getElementById('taskDrawer');
   const title = document.getElementById('taskDrawerTitle');
   const deleteBtn = document.getElementById('btnDeleteTask');
   const cloneBtn = document.getElementById('btnCloneTask');
 
+  pendingLinkedInventoryId = null;
   updateLinkedInventoryDropdown();
 
   if (taskId) {
@@ -519,8 +897,12 @@ window.openTaskDrawer = function(taskId = null) {
     document.getElementById('taskAssetInput').value = task.assetName || '';
     document.getElementById('taskTitleInput').value = task.title || '';
     document.getElementById('taskIntervalInput').value = task.intervalDays || 30;
-    document.getElementById('taskNextDueInput').value = (task.nextDueDate || '').split('T')[0];
+    const rawDue = toDateStr(task.nextDueDate);
+    const adjustedDue = avoidFriSat(rawDue);
+    document.getElementById('taskNextDueInput').value = adjustedDue;
+    showTaskDueDateShiftHint(rawDue, adjustedDue);
     document.getElementById('taskLinkedInventorySelect').value = task.linkedInventoryId || '';
+    previousLinkedInventoryId = task.linkedInventoryId || '';
     document.getElementById('taskMemoInput').value = task.memo || '';
     deleteBtn.classList.remove('hidden');
     cloneBtn.classList.remove('hidden');
@@ -530,11 +912,20 @@ window.openTaskDrawer = function(taskId = null) {
     document.getElementById('taskAssetInput').value = '';
     document.getElementById('taskTitleInput').value = '';
     document.getElementById('taskIntervalInput').value = '30';
-    
-    const d = new Date();
-    d.setDate(d.getDate() + 30);
-    document.getElementById('taskNextDueInput').value = d.toISOString().split('T')[0];
+
+    let rawDue;
+    if (presetDate) {
+      rawDue = toDateStr(presetDate);
+    } else {
+      const d = new Date();
+      d.setDate(d.getDate() + 30);
+      rawDue = toDateStr(d);
+    }
+    const adjustedDue = avoidFriSat(rawDue);
+    document.getElementById('taskNextDueInput').value = adjustedDue;
+    showTaskDueDateShiftHint(rawDue, adjustedDue);
     document.getElementById('taskLinkedInventorySelect').value = '';
+    previousLinkedInventoryId = '';
     document.getElementById('taskMemoInput').value = '';
     deleteBtn.classList.add('hidden');
     cloneBtn.classList.add('hidden');
@@ -545,6 +936,8 @@ window.openTaskDrawer = function(taskId = null) {
 
 window.closeTaskDrawer = function() {
   document.getElementById('taskDrawer').classList.add('hidden');
+  pendingLinkedInventoryId = null;
+  showTaskDueDateShiftHint(null, null);
 };
 
 window.setTaskAsset = function(val) {
@@ -555,7 +948,10 @@ window.setTaskInterval = function(days) {
   document.getElementById('taskIntervalInput').value = days;
   const d = new Date();
   d.setDate(d.getDate() + days);
-  document.getElementById('taskNextDueInput').value = d.toISOString().split('T')[0];
+  const rawDue = toDateStr(d);
+  const adjustedDue = avoidFriSat(rawDue);
+  document.getElementById('taskNextDueInput').value = adjustedDue;
+  showTaskDueDateShiftHint(rawDue, adjustedDue);
 };
 
 window.cloneCurrentTask = function() {
@@ -572,7 +968,8 @@ window.saveTaskFromDrawer = async function() {
   const title = document.getElementById('taskTitleInput').value.trim();
   const intervalDays = parseInt(document.getElementById('taskIntervalInput').value) || 30;
   const nextDueDateRaw = document.getElementById('taskNextDueInput').value;
-  const linkedInventoryId = document.getElementById('taskLinkedInventorySelect').value;
+  const linkedInventoryRaw = document.getElementById('taskLinkedInventorySelect').value;
+  const linkedInventoryId = linkedInventoryRaw && linkedInventoryRaw !== '__CREATE_NEW__' ? linkedInventoryRaw : null;
   const memo = document.getElementById('taskMemoInput').value.trim();
 
   if (!assetName || !title) {
@@ -584,8 +981,8 @@ window.saveTaskFromDrawer = async function() {
     assetName,
     title,
     intervalDays,
-    nextDueDate: new Date(nextDueDateRaw || Date.now()).toISOString(),
-    linkedInventoryId: linkedInventoryId || null,
+    nextDueDate: dateStrToFirestoreISO(nextDueDateRaw || toDateStr(new Date())),
+    linkedInventoryId,
     qtyRequired: 1,
     memo
   };
@@ -611,17 +1008,55 @@ window.deleteCurrentTask = async function() {
 function updateLinkedInventoryDropdown() {
   const select = document.getElementById('taskLinkedInventorySelect');
   if (!select) return;
-  const currentVal = select.value;
-  select.innerHTML = '<option value="">No part required</option>' + 
-    inventoryItems.map(i => `<option value="${i.id}">${i.name} (${i.qtyOnHand} on hand)</option>`).join('');
-  select.value = currentVal;
+  const targetVal = pendingLinkedInventoryId || (select.value !== '__CREATE_NEW__' ? select.value : previousLinkedInventoryId);
+
+  select.innerHTML =
+    '<option value="">No part required</option>' +
+    '<option value="__CREATE_NEW__">+ Create new spare part...</option>' +
+    inventoryItems.map(i => `<option value="${i.id}">${escapeHtml(i.name)} (${i.qtyOnHand} on hand)</option>`).join('');
+
+  if (targetVal && inventoryItems.some(i => i.id === targetVal)) {
+    select.value = targetVal;
+    previousLinkedInventoryId = targetVal;
+    if (pendingLinkedInventoryId === targetVal) {
+      pendingLinkedInventoryId = null;
+    }
+  } else if (!pendingLinkedInventoryId) {
+    select.value = '';
+  }
 }
 
+document.getElementById('taskNextDueInput')?.addEventListener('change', (e) => {
+  const raw = e.target.value;
+  if (!raw) {
+    showTaskDueDateShiftHint(null, null);
+    return;
+  }
+  const adjusted = avoidFriSat(raw);
+  if (adjusted !== raw) {
+    e.target.value = adjusted;
+  }
+  showTaskDueDateShiftHint(raw, adjusted);
+});
+
+document.getElementById('taskLinkedInventorySelect')?.addEventListener('change', (e) => {
+  const val = e.target.value;
+  if (val === '__CREATE_NEW__') {
+    e.target.value = previousLinkedInventoryId || '';
+    const prefillFit = document.getElementById('taskAssetInput')?.value.trim() || '';
+    openInventoryDrawer(null, { fromTaskDrawer: true, prefillFit });
+  } else {
+    previousLinkedInventoryId = val;
+  }
+});
+
 // 9. INVENTORY DRAWER (ADD / EDIT)
-window.openInventoryDrawer = function(itemId = null) {
+window.openInventoryDrawer = function(itemId = null, options = {}) {
   const drawer = document.getElementById('inventoryDrawer');
   const title = document.getElementById('inventoryDrawerTitle');
   const deleteBtn = document.getElementById('btnDeleteInventory');
+
+  isCreatingPartFromTaskDrawer = Boolean(!itemId && options.fromTaskDrawer);
 
   if (itemId) {
     const item = inventoryItems.find(i => i.id === itemId);
@@ -641,7 +1076,7 @@ window.openInventoryDrawer = function(itemId = null) {
     title.innerText = 'New Spare Part';
     document.getElementById('editInventoryId').value = '';
     document.getElementById('invNameInput').value = '';
-    document.getElementById('invFitInput').value = '';
+    document.getElementById('invFitInput').value = options.prefillFit || '';
     document.getElementById('invQtyInput').value = '1';
     document.getElementById('invParInput').value = '1';
     document.getElementById('invLocationInput').value = 'Utility Room > Overhead Rack';
@@ -656,6 +1091,7 @@ window.openInventoryDrawer = function(itemId = null) {
 
 window.closeInventoryDrawer = function() {
   document.getElementById('inventoryDrawer').classList.add('hidden');
+  isCreatingPartFromTaskDrawer = false;
 };
 
 window.setInvLocation = function(val) {
@@ -690,7 +1126,21 @@ window.saveInventoryFromDrawer = async function() {
   if (id) {
     await db.collection('inventory_items').doc(id).update(payload);
   } else {
-    await db.collection('inventory_items').add(payload);
+    const docRef = await db.collection('inventory_items').add(payload);
+    if (isCreatingPartFromTaskDrawer) {
+      pendingLinkedInventoryId = docRef.id;
+      previousLinkedInventoryId = docRef.id;
+      const select = document.getElementById('taskLinkedInventorySelect');
+      if (select) {
+        if (!Array.from(select.options).some(opt => opt.value === docRef.id)) {
+          const opt = document.createElement('option');
+          opt.value = docRef.id;
+          opt.textContent = `${name} (${qtyOnHand} on hand)`;
+          select.appendChild(opt);
+        }
+        select.value = docRef.id;
+      }
+    }
   }
 
   closeInventoryDrawer();
@@ -795,10 +1245,11 @@ document.getElementById('btnConfirmComplete')?.addEventListener('click', async (
 
   try {
     const serviceDateVal = document.getElementById('modalServiceDate').value;
-    const completedDate = serviceDateVal ? new Date(serviceDateVal) : new Date();
-
-    const nextDate = new Date(completedDate);
-    nextDate.setDate(nextDate.getDate() + (selectedTask.intervalDays || 30));
+    const completedDateStr = serviceDateVal || toDateStr(new Date());
+    const completedDate = new Date(completedDateStr);
+    const nextDueISO = dateStrToFirestoreISO(
+      addDaysAvoidingFriSat(completedDateStr, selectedTask.intervalDays || 30)
+    );
 
     let photoData = null;
     const file = document.getElementById('modalPhotoInput').files[0];
@@ -820,7 +1271,7 @@ document.getElementById('btnConfirmComplete')?.addEventListener('click', async (
 
     await db.collection('maintenance_tasks').doc(selectedTask.id).update({
       lastCompletedDate: completedDate.toISOString(),
-      nextDueDate: nextDate.toISOString()
+      nextDueDate: nextDueISO
     });
 
     if (selectedTask.linkedInventoryId) {
@@ -909,7 +1360,7 @@ window.pairBarcodeToNew = function(barcode) {
 
 // 13. TAB NAVIGATION
 window.switchTab = function(tabName) {
-  ['tasks', 'inventory', 'history', 'scanner', 'settings'].forEach(t => {
+  ['tasks', 'calendar', 'inventory', 'history', 'scanner', 'settings'].forEach(t => {
     document.getElementById(`view${t.charAt(0).toUpperCase() + t.slice(1)}`)?.classList.add('hidden');
     const btn = document.getElementById(`tabBtn-${t}`);
     if (btn) {
@@ -923,6 +1374,10 @@ window.switchTab = function(tabName) {
   if (activeBtn) {
     activeBtn.classList.remove('text-slate-400');
     activeBtn.classList.add('text-sky-400');
+  }
+
+  if (tabName === 'calendar') {
+    renderCalendar();
   }
 
   if (tabName === 'scanner') {
@@ -969,7 +1424,7 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
     title: 'Replace Stage 1 Sediment Cartridge',
     intervalDays: 90,
     lastCompletedDate: new Date().toISOString(),
-    nextDueDate: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+    nextDueDate: dateStrToFirestoreISO(addDaysAvoidingFriSat(new Date(), 90)),
     linkedInventoryId: 'item-ispring-sediment',
     qtyRequired: 1,
     memo: 'Shut inlet valve first. Release pressure button on top of cap.'
@@ -981,7 +1436,7 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
     title: 'Replace 16x25x4 Media Filter',
     intervalDays: 30,
     lastCompletedDate: new Date().toISOString(),
-    nextDueDate: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+    nextDueDate: dateStrToFirestoreISO(addDaysAvoidingFriSat(new Date(), 30)),
     linkedInventoryId: 'item-furnace-filter',
     qtyRequired: 1,
     memo: 'Check airflow arrow points toward blower cabinet.'
@@ -993,7 +1448,7 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
     title: 'Drain & Flush Sediment',
     intervalDays: 180,
     lastCompletedDate: new Date().toISOString(),
-    nextDueDate: new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString(),
+    nextDueDate: dateStrToFirestoreISO(addDaysAvoidingFriSat(new Date(), 120)),
     memo: 'Connect 3/4" hose, drain 5 gallons into bucket until clear.'
   });
 
