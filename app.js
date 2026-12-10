@@ -1463,6 +1463,9 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
 const GEMINI_KEY_STORAGE = 'homehub_gemini_api_key';
 const GEMINI_MODEL_STORAGE = 'homehub_gemini_model';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const SUPPORTED_GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+const GEMINI_TIMEOUT_MS = 20000;
+const MAX_GEMINI_TOOL_TURNS = 3;
 
 let geminiApiHistory = [];
 let geminiUiMessages = [];
@@ -1472,12 +1475,22 @@ let geminiIsSending = false;
 let geminiSpeechRecognition = null;
 let geminiIsListening = false;
 
+function sanitizeGeminiApiKey(raw) {
+  return String(raw || '').replace(/[\r\n\t\s]+/g, '').trim();
+}
+
+function isValidHeaderApiKey(key) {
+  return Boolean(key) && /^[\x21-\x7E]+$/.test(key);
+}
+
 function getGeminiApiKey() {
-  return (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+  const cleaned = sanitizeGeminiApiKey(localStorage.getItem(GEMINI_KEY_STORAGE));
+  return isValidHeaderApiKey(cleaned) ? cleaned : '';
 }
 
 function getGeminiModel() {
-  return localStorage.getItem(GEMINI_MODEL_STORAGE) || DEFAULT_GEMINI_MODEL;
+  const saved = (localStorage.getItem(GEMINI_MODEL_STORAGE) || '').trim();
+  return SUPPORTED_GEMINI_MODELS.includes(saved) ? saved : DEFAULT_GEMINI_MODEL;
 }
 
 function syncGeminiSettingsUI() {
@@ -1517,12 +1530,17 @@ function syncGeminiSettingsUI() {
 window.saveGeminiSettings = function() {
   const keyInput = document.getElementById('geminiApiKeyInput');
   const modelSelect = document.getElementById('geminiModelSelect');
-  const rawKey = (keyInput?.value || '').trim();
+  const rawInput = (keyInput?.value || '').trim();
 
-  if (rawKey && !rawKey.startsWith('••')) {
-    localStorage.setItem(GEMINI_KEY_STORAGE, rawKey);
+  if (rawInput && !rawInput.startsWith('••')) {
+    const cleanedKey = sanitizeGeminiApiKey(rawInput);
+    if (!isValidHeaderApiKey(cleanedKey)) {
+      alert('That API key contains invalid characters. Please paste the exact key from Google AI Studio.');
+      return;
+    }
+    localStorage.setItem(GEMINI_KEY_STORAGE, cleanedKey);
   }
-  if (modelSelect?.value) {
+  if (modelSelect?.value && SUPPORTED_GEMINI_MODELS.includes(modelSelect.value)) {
     localStorage.setItem(GEMINI_MODEL_STORAGE, modelSelect.value);
   }
 
@@ -1532,12 +1550,16 @@ window.saveGeminiSettings = function() {
 
 window.saveGeminiQuickKey = function() {
   const input = document.getElementById('geminiQuickKeyInput');
-  const rawKey = (input?.value || '').trim();
-  if (!rawKey) {
+  const cleanedKey = sanitizeGeminiApiKey(input?.value);
+  if (!cleanedKey) {
     alert('Please paste your Gemini API key from Google AI Studio.');
     return;
   }
-  localStorage.setItem(GEMINI_KEY_STORAGE, rawKey);
+  if (!isValidHeaderApiKey(cleanedKey)) {
+    alert('That API key contains invalid characters. Please paste the exact key from Google AI Studio.');
+    return;
+  }
+  localStorage.setItem(GEMINI_KEY_STORAGE, cleanedKey);
   if (input) input.value = '';
   syncGeminiSettingsUI();
   renderGeminiMessages();
@@ -1549,6 +1571,14 @@ window.clearGeminiApiKey = function() {
   localStorage.removeItem(GEMINI_KEY_STORAGE);
   syncGeminiSettingsUI();
 };
+
+document.getElementById('geminiModelSelect')?.addEventListener('change', (e) => {
+  const chosen = e.target.value;
+  if (SUPPORTED_GEMINI_MODELS.includes(chosen)) {
+    localStorage.setItem(GEMINI_MODEL_STORAGE, chosen);
+    syncGeminiSettingsUI();
+  }
+});
 
 window.openGeminiDrawer = function() {
   syncGeminiSettingsUI();
@@ -2116,8 +2146,96 @@ async function executeGeminiToolCall(name, args, actionsLog, deleteIds) {
   return { ok: false, error: `Unknown tool "${name}".` };
 }
 
+function isNonEmptyGeminiPart(part) {
+  if (!part || typeof part !== 'object') return false;
+  if (part.functionCall && typeof part.functionCall.name === 'string' && part.functionCall.name.trim()) return true;
+  if (part.functionResponse && typeof part.functionResponse.name === 'string' && part.functionResponse.name.trim()) return true;
+  if (typeof part.text === 'string' && part.text.length > 0) return true;
+  if (typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0) return true;
+  return false;
+}
+
+function sanitizeGeminiHistory(history, requireUserLast = true) {
+  const cleaned = [];
+  for (const turn of (Array.isArray(history) ? history : [])) {
+    if (!turn || (turn.role !== 'user' && turn.role !== 'model') || !Array.isArray(turn.parts)) continue;
+    const validParts = turn.parts.filter(isNonEmptyGeminiPart);
+    if (validParts.length === 0) continue;
+    cleaned.push({ role: turn.role, parts: validParts });
+  }
+  if (requireUserLast) {
+    while (cleaned.length > 0 && cleaned[cleaned.length - 1].role === 'model') {
+      cleaned.pop();
+    }
+  }
+  return cleaned;
+}
+
+function withTimeout(promise, ms, label) {
+  let timerId;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => {
+      const err = new Error(`${label} timed out after ${Math.round(ms / 1000)}s`);
+      err.name = 'TimeoutError';
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timerId));
+}
+
+async function fetchGeminiWithTimeout(endpoint, apiKey, payload, timeoutMs = GEMINI_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+
+    const rawText = await response.text();
+    let data = null;
+    try {
+      data = rawText ? JSON.parse(rawText) : null;
+    } catch (_) {
+      data = null;
+    }
+
+    if (!response.ok) {
+      const apiStatus = data?.error?.status ? ` (${data.error.status})` : '';
+      const apiMessage = data?.error?.message || rawText.trim().slice(0, 300) || response.statusText || 'Unknown API error';
+      const err = new Error(`HTTP ${response.status}${apiStatus}: ${apiMessage}`);
+      err.httpStatus = response.status;
+      throw err;
+    }
+
+    if (!data || typeof data !== 'object') {
+      throw new Error(`HTTP ${response.status}: Invalid JSON response from Gemini API.`);
+    }
+    return data;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Try again or switch to Gemini 3.5 Flash-Lite in Tools.`);
+      timeoutErr.name = 'AbortError';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timerId);
+  }
+}
+
 window.sendGeminiMessage = async function() {
   if (geminiIsSending) return;
+
+  const input = document.getElementById('geminiPromptInput');
+  const sendBtn = document.getElementById('btnSendGemini');
+  const promptText = (input?.value || '').trim();
+  if (!promptText) return;
 
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
@@ -2125,11 +2243,6 @@ window.sendGeminiMessage = async function() {
     document.getElementById('geminiQuickKeyInput')?.focus();
     return;
   }
-
-  const input = document.getElementById('geminiPromptInput');
-  const sendBtn = document.getElementById('btnSendGemini');
-  const promptText = (input?.value || '').trim();
-  if (!promptText) return;
 
   input.value = '';
   input.style.height = 'auto';
@@ -2140,54 +2253,75 @@ window.sendGeminiMessage = async function() {
   const loadingIdx = geminiUiMessages.push({ role: 'loading', text: 'Thinking...' }) - 1;
   renderGeminiMessages();
 
-  // Save rollback checkpoint in case the API call fails
   const historyCheckpoint = geminiApiHistory.length;
-  geminiApiHistory.push({ role: 'user', parts: [{ text: promptText }] });
-
   const actionsLog = [];
   const deleteIds = [];
-  const model = getGeminiModel();
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   try {
+    // Clean any invalid prior history and append the new user turn
+    geminiApiHistory = sanitizeGeminiHistory(geminiApiHistory, false);
+    geminiApiHistory.push({ role: 'user', parts: [{ text: promptText }] });
+
+    const model = getGeminiModel();
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     let finalText = '';
 
-    for (let step = 0; step < 6; step++) {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: buildGeminiSystemPrompt() }] },
-          contents: geminiApiHistory,
-          tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }]
-        })
-      });
+    // Allow up to MAX_GEMINI_TOOL_TURNS (3) tool-calling turns + 1 final synthesis turn if needed
+    for (let turn = 0; turn <= MAX_GEMINI_TOOL_TURNS; turn++) {
+      const allowTools = turn < MAX_GEMINI_TOOL_TURNS;
+      const contentsToSend = sanitizeGeminiHistory(geminiApiHistory, true);
+      if (contentsToSend.length === 0) {
+        throw new Error('Conversation history was empty.');
+      }
 
-      const data = await response.json();
-      if (!response.ok) {
-        const errMsg = data?.error?.message || `HTTP ${response.status}`;
-        throw new Error(errMsg);
+      const systemPromptText = buildGeminiSystemPrompt();
+      const requestBody = {
+        systemInstruction: { parts: [{ text: systemPromptText }] },
+        contents: contentsToSend,
+        generationConfig: {
+          thinkingConfig: { thinkingLevel: 'LOW' }
+        },
+        tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }]
+      };
+
+      if (!allowTools) {
+        requestBody.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+      }
+
+      const data = await fetchGeminiWithTimeout(endpoint, apiKey, requestBody, GEMINI_TIMEOUT_MS);
+
+      if (data?.promptFeedback?.blockReason) {
+        throw new Error(`Request blocked by Gemini safety filter (${data.promptFeedback.blockReason}).`);
       }
 
       const candidate = data?.candidates?.[0];
-      const modelContent = candidate?.content;
-      if (!modelContent || !Array.isArray(modelContent.parts)) {
-        throw new Error('Gemini returned an empty response.');
+      const rawParts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
+      const validModelParts = rawParts.filter(isNonEmptyGeminiPart);
+
+      if (validModelParts.length === 0) {
+        const reason = candidate?.finishReason ? ` (finishReason: ${candidate.finishReason})` : '';
+        throw new Error(`Gemini returned an empty response${reason}.`);
       }
 
-      // Preserve exact candidate.content (including any thoughtSignature on functionCall parts)
-      geminiApiHistory.push(modelContent);
+      // Preserve exact non-empty model parts (including any thoughtSignature required for Gemini 3+/4 function calling)
+      geminiApiHistory.push({
+        role: 'model',
+        parts: validModelParts
+      });
 
-      const functionCalls = modelContent.parts.filter(p => p.functionCall);
-      if (functionCalls.length === 0) {
-        finalText = modelContent.parts
-          .filter(p => typeof p.text === 'string' && !p.thought)
-          .map(p => p.text)
-          .join('\n')
-          .trim();
+      const functionCalls = [];
+      const visibleTextChunks = [];
+      for (const part of validModelParts) {
+        if (part.thought) continue;
+        if (part.functionCall && part.functionCall.name) {
+          functionCalls.push(part.functionCall);
+        } else if (typeof part.text === 'string' && part.text.trim()) {
+          visibleTextChunks.push(part.text.trim());
+        }
+      }
+
+      if (functionCalls.length === 0 || !allowTools) {
+        finalText = visibleTextChunks.join('\n').trim();
         break;
       }
 
@@ -2195,18 +2329,31 @@ window.sendGeminiMessage = async function() {
       renderGeminiMessages();
 
       const functionResponseParts = [];
-      for (const part of functionCalls) {
-        const fc = part.functionCall;
+      for (const fc of functionCalls) {
         let result;
         try {
-          result = await executeGeminiToolCall(fc.name, fc.args, actionsLog, deleteIds);
+          result = await withTimeout(
+            executeGeminiToolCall(fc.name, fc.args, actionsLog, deleteIds),
+            GEMINI_TIMEOUT_MS,
+            `Action "${fc.name}"`
+          );
         } catch (toolErr) {
           actionsLog.push({ label: `Error running ${fc.name}: ${toolErr.message}`, error: true });
           result = { ok: false, error: toolErr.message };
         }
-        const respObj = { name: fc.name, response: result };
-        if (fc.id) respObj.id = fc.id;
-        functionResponseParts.push({ functionResponse: respObj });
+        const functionResponse = {
+          name: fc.name,
+          response: result && typeof result === 'object' ? result : { ok: true, value: result }
+        };
+        if (fc.id !== undefined && fc.id !== null && fc.id !== '') {
+          functionResponse.id = fc.id;
+        }
+        functionResponseParts.push({ functionResponse });
+      }
+
+      if (functionResponseParts.length === 0) {
+        finalText = visibleTextChunks.join('\n').trim();
+        break;
       }
 
       geminiApiHistory.push({ role: 'user', parts: functionResponseParts });
@@ -2223,10 +2370,11 @@ window.sendGeminiMessage = async function() {
       deleteIds
     };
   } catch (err) {
-    geminiApiHistory.length = historyCheckpoint;
+    geminiApiHistory.length = Math.min(historyCheckpoint, geminiApiHistory.length);
+    const detail = err?.message || 'Unexpected error while contacting Gemini.';
     geminiUiMessages[loadingIdx] = {
       role: 'model',
-      text: `Could not reach Gemini (${err.message}). Check your API key or model selection in the Tools tab.`,
+      text: detail,
       actions: actionsLog,
       deleteIds,
       isError: true
@@ -2234,6 +2382,15 @@ window.sendGeminiMessage = async function() {
   } finally {
     geminiIsSending = false;
     if (sendBtn) sendBtn.disabled = false;
+    if (geminiUiMessages[loadingIdx]?.role === 'loading') {
+      geminiUiMessages[loadingIdx] = {
+        role: 'model',
+        text: 'Request did not complete. Please try again.',
+        actions: actionsLog,
+        deleteIds,
+        isError: true
+      };
+    }
     renderGeminiMessages();
   }
 };
