@@ -1457,5 +1457,838 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
   switchTab('tasks');
 });
 
-// 15. INITIALIZATION
+// ==========================================
+// 15. GEMINI AI ASSISTANT (TOOL-ENABLED)
+// ==========================================
+const GEMINI_KEY_STORAGE = 'homehub_gemini_api_key';
+const GEMINI_MODEL_STORAGE = 'homehub_gemini_model';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+
+let geminiApiHistory = [];
+let geminiUiMessages = [];
+let geminiPendingDeletes = {};
+let geminiDeleteCounter = 0;
+let geminiIsSending = false;
+let geminiSpeechRecognition = null;
+let geminiIsListening = false;
+
+function getGeminiApiKey() {
+  return (localStorage.getItem(GEMINI_KEY_STORAGE) || '').trim();
+}
+
+function getGeminiModel() {
+  return localStorage.getItem(GEMINI_MODEL_STORAGE) || DEFAULT_GEMINI_MODEL;
+}
+
+function syncGeminiSettingsUI() {
+  const key = getGeminiApiKey();
+  const model = getGeminiModel();
+
+  const keyInput = document.getElementById('geminiApiKeyInput');
+  const modelSelect = document.getElementById('geminiModelSelect');
+  const badge = document.getElementById('geminiKeyStatusBadge');
+  const clearBtn = document.getElementById('btnClearGeminiKey');
+  const modelLabel = document.getElementById('geminiDrawerModelLabel');
+  const setupBanner = document.getElementById('geminiSetupBanner');
+
+  if (keyInput && document.activeElement !== keyInput) {
+    keyInput.value = key ? '••••••••••••••••' : '';
+  }
+  if (modelSelect) modelSelect.value = model;
+  if (modelLabel) modelLabel.innerText = model;
+
+  if (key) {
+    if (badge) {
+      badge.innerText = 'Connected';
+      badge.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
+    }
+    clearBtn?.classList.remove('hidden');
+    setupBanner?.classList.add('hidden');
+  } else {
+    if (badge) {
+      badge.innerText = 'Not Set';
+      badge.className = 'text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-700 text-slate-400';
+    }
+    clearBtn?.classList.add('hidden');
+    setupBanner?.classList.remove('hidden');
+  }
+}
+
+window.saveGeminiSettings = function() {
+  const keyInput = document.getElementById('geminiApiKeyInput');
+  const modelSelect = document.getElementById('geminiModelSelect');
+  const rawKey = (keyInput?.value || '').trim();
+
+  if (rawKey && !rawKey.startsWith('••')) {
+    localStorage.setItem(GEMINI_KEY_STORAGE, rawKey);
+  }
+  if (modelSelect?.value) {
+    localStorage.setItem(GEMINI_MODEL_STORAGE, modelSelect.value);
+  }
+
+  syncGeminiSettingsUI();
+  alert('Gemini settings saved on this device.');
+};
+
+window.saveGeminiQuickKey = function() {
+  const input = document.getElementById('geminiQuickKeyInput');
+  const rawKey = (input?.value || '').trim();
+  if (!rawKey) {
+    alert('Please paste your Gemini API key from Google AI Studio.');
+    return;
+  }
+  localStorage.setItem(GEMINI_KEY_STORAGE, rawKey);
+  if (input) input.value = '';
+  syncGeminiSettingsUI();
+  renderGeminiMessages();
+  document.getElementById('geminiPromptInput')?.focus();
+};
+
+window.clearGeminiApiKey = function() {
+  if (!confirm('Remove the saved Gemini API key from this device?')) return;
+  localStorage.removeItem(GEMINI_KEY_STORAGE);
+  syncGeminiSettingsUI();
+};
+
+window.openGeminiDrawer = function() {
+  syncGeminiSettingsUI();
+  renderGeminiMessages();
+  document.getElementById('geminiDrawer')?.classList.remove('hidden');
+  lucide.createIcons();
+  if (getGeminiApiKey()) {
+    setTimeout(() => document.getElementById('geminiPromptInput')?.focus(), 80);
+  }
+};
+
+window.closeGeminiDrawer = function() {
+  if (geminiIsListening && geminiSpeechRecognition) {
+    try { geminiSpeechRecognition.stop(); } catch (_) {}
+  }
+  document.getElementById('geminiDrawer')?.classList.add('hidden');
+};
+
+window.resetGeminiChat = function() {
+  geminiApiHistory = [];
+  geminiUiMessages = [];
+  geminiPendingDeletes = {};
+  renderGeminiMessages();
+};
+
+window.useGeminiSuggestion = function(promptText) {
+  const input = document.getElementById('geminiPromptInput');
+  if (!input) return;
+  input.value = promptText;
+  sendGeminiMessage();
+};
+
+function formatGeminiText(text) {
+  const safe = escapeHtml(text || '');
+  return safe
+    .replace(/\*\*(.+?)\*\*/g, '<strong class="text-white font-semibold">$1</strong>')
+    .replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-slate-800 text-sky-300 font-mono text-[11px]">$1</code>')
+    .replace(/\n/g, '<br>');
+}
+
+function renderGeminiMessages() {
+  const container = document.getElementById('geminiMessages');
+  if (!container) return;
+
+  if (geminiUiMessages.length === 0) {
+    container.innerHTML = `
+      <div class="py-4 space-y-4">
+        <div class="text-center space-y-1">
+          <div class="w-11 h-11 rounded-2xl bg-indigo-500/15 text-indigo-400 mx-auto flex items-center justify-center">
+            <i data-lucide="sparkles" class="w-5 h-5"></i>
+          </div>
+          <h4 class="text-sm font-bold text-white">Ask Gemini to manage Home Hub</h4>
+          <p class="text-xs text-slate-400 max-w-xs mx-auto">
+            Update due dates, add or edit tasks, log completed services, or add & adjust spare parts. Deletes always ask you to confirm first.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 gap-2">
+          <button type="button" onclick="useGeminiSuggestion('What maintenance tasks are coming up next?')"
+            class="text-left px-3.5 py-2.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 border border-slate-700/70 text-xs text-slate-300 transition">
+            "What maintenance tasks are coming up next?"
+          </button>
+          <button type="button" onclick="useGeminiSuggestion('Move the furnace filter task to next Sunday')"
+            class="text-left px-3.5 py-2.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 border border-slate-700/70 text-xs text-slate-300 transition">
+            "Move the furnace filter task to next Sunday"
+          </button>
+          <button type="button" onclick="useGeminiSuggestion('Add 2x 16x25x1 furnace filters to spares in Utility Room')"
+            class="text-left px-3.5 py-2.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 border border-slate-700/70 text-xs text-slate-300 transition">
+            "Add 2x 16x25x1 furnace filters to spares in Utility Room"
+          </button>
+          <button type="button" onclick="useGeminiSuggestion('Check which spare parts are low or need reorder')"
+            class="text-left px-3.5 py-2.5 rounded-xl bg-slate-900/80 hover:bg-slate-900 border border-slate-700/70 text-xs text-slate-300 transition">
+            "Check which spare parts are low or need reorder"
+          </button>
+        </div>
+      </div>
+    `;
+    lucide.createIcons();
+    return;
+  }
+
+  container.innerHTML = geminiUiMessages.map(msg => {
+    if (msg.role === 'user') {
+      return `
+        <div class="flex justify-end">
+          <div class="max-w-[85%] bg-indigo-600 text-white rounded-2xl rounded-br-md px-3.5 py-2.5 text-xs leading-relaxed shadow-sm">
+            ${escapeHtml(msg.text).replace(/\n/g, '<br>')}
+          </div>
+        </div>
+      `;
+    }
+
+    if (msg.role === 'loading') {
+      return `
+        <div class="flex justify-start">
+          <div class="bg-slate-900/90 border border-slate-700/80 text-slate-400 rounded-2xl rounded-bl-md px-3.5 py-2.5 text-xs flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-indigo-400 animate-ping"></span>
+            <span>${escapeHtml(msg.text || 'Thinking...')}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    const actionsHtml = (msg.actions && msg.actions.length > 0)
+      ? `<div class="space-y-1 mb-2">${msg.actions.map(act => `
+          <div class="text-[11px] px-2.5 py-1.5 rounded-xl ${act.error ? 'bg-rose-500/15 border border-rose-500/30 text-rose-300' : 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-300'} font-medium">
+            ${act.error ? '⚠ ' : '✓ '}${escapeHtml(act.label)}
+          </div>
+        `).join('')}</div>`
+      : '';
+
+    const deletesHtml = (msg.deleteIds && msg.deleteIds.length > 0)
+      ? `<div class="space-y-2 mt-2.5">${msg.deleteIds.map(delId => {
+          const d = geminiPendingDeletes[delId];
+          if (!d) return '';
+          if (d.status === 'deleted') {
+            return `<div class="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300 font-semibold">✓ Deleted ${escapeHtml(d.label)}</div>`;
+          }
+          if (d.status === 'cancelled') {
+            return `<div class="p-2.5 rounded-xl bg-slate-800 border border-slate-700 text-[11px] text-slate-400">Cancelled delete for ${escapeHtml(d.label)}</div>`;
+          }
+          return `
+            <div class="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 space-y-2">
+              <div class="text-[11px] text-rose-200 font-semibold">Confirm Delete: ${escapeHtml(d.label)}</div>
+              ${d.reason ? `<div class="text-[10px] text-rose-300/80">${escapeHtml(d.reason)}</div>` : ''}
+              <div class="flex gap-2">
+                <button type="button" onclick="confirmGeminiDelete('${delId}')" class="flex-1 py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg text-[11px] active:scale-95 transition">
+                  Confirm Delete
+                </button>
+                <button type="button" onclick="cancelGeminiDelete('${delId}')" class="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-200 font-semibold rounded-lg text-[11px] active:scale-95 transition">
+                  Cancel
+                </button>
+              </div>
+            </div>
+          `;
+        }).join('')}</div>`
+      : '';
+
+    return `
+      <div class="flex justify-start">
+        <div class="max-w-[90%] bg-slate-900/90 border ${msg.isError ? 'border-rose-500/40 text-rose-300' : 'border-slate-700/80 text-slate-200'} rounded-2xl rounded-bl-md px-3.5 py-2.5 text-xs leading-relaxed">
+          ${actionsHtml}
+          <div>${formatGeminiText(msg.text)}</div>
+          ${deletesHtml}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.scrollTop = container.scrollHeight;
+  lucide.createIcons();
+}
+
+window.confirmGeminiDelete = async function(delId) {
+  const entry = geminiPendingDeletes[delId];
+  if (!entry || entry.status !== 'pending') return;
+  try {
+    await db.collection(entry.collection).doc(entry.id).delete();
+    entry.status = 'deleted';
+    renderGeminiMessages();
+  } catch (err) {
+    alert('Failed to delete: ' + err.message);
+  }
+};
+
+window.cancelGeminiDelete = function(delId) {
+  const entry = geminiPendingDeletes[delId];
+  if (!entry || entry.status !== 'pending') return;
+  entry.status = 'cancelled';
+  renderGeminiMessages();
+};
+
+const GEMINI_TOOL_DECLARATIONS = [
+  {
+    name: 'create_task',
+    description: 'Create a new recurring home maintenance task. Due dates on Friday or Saturday are automatically pushed to Sunday.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        assetName: { type: 'STRING', description: 'Equipment or system name (e.g. Furnace, Water Softener, Dishwasher)' },
+        title: { type: 'STRING', description: 'Task action title (e.g. Replace 16x25x1 Filter)' },
+        intervalDays: { type: 'INTEGER', description: 'Repeat interval in days (default 30)' },
+        nextDueDate: { type: 'STRING', description: 'Next due date in YYYY-MM-DD format (optional; defaults to today + intervalDays)' },
+        linkedInventoryId: { type: 'STRING', description: 'Optional inventory item ID from the spares list to link' },
+        qtyRequired: { type: 'INTEGER', description: 'Quantity of linked part consumed per service (default 1)' },
+        memo: { type: 'STRING', description: 'Optional notes or instructions' }
+      },
+      required: ['assetName', 'title']
+    }
+  },
+  {
+    name: 'update_task',
+    description: 'Update an existing maintenance task (change due date, title, equipment name, repeat interval, linked spare part, or notes). Friday/Saturday due dates are automatically pushed to Sunday.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        taskId: { type: 'STRING', description: 'Exact ID of the task from the current tasks list' },
+        assetName: { type: 'STRING', description: 'Updated equipment/system name' },
+        title: { type: 'STRING', description: 'Updated task title' },
+        intervalDays: { type: 'INTEGER', description: 'Updated repeat interval in days' },
+        nextDueDate: { type: 'STRING', description: 'Updated next due date in YYYY-MM-DD format' },
+        linkedInventoryId: { type: 'STRING', description: 'Inventory item ID to link, or empty string "" to unlink' },
+        qtyRequired: { type: 'INTEGER', description: 'Updated quantity of linked part required' },
+        memo: { type: 'STRING', description: 'Updated notes/instructions' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'complete_task',
+    description: 'Log a maintenance task as completed, create a service proof log in Vault, advance its next due date by intervalDays (pushing Fri/Sat to Sunday), and auto-decrement its linked spare part stock.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        taskId: { type: 'STRING', description: 'Exact ID of the task to mark complete' },
+        completedDate: { type: 'STRING', description: 'Completion date in YYYY-MM-DD format (defaults to today)' },
+        notes: { type: 'STRING', description: 'Optional service notes or readings' }
+      },
+      required: ['taskId']
+    }
+  },
+  {
+    name: 'create_spare_part',
+    description: 'Add a new spare part or consumable to the Spares inventory list. Returns the new item ID so it can also be linked to a task.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        name: { type: 'STRING', description: 'Part name (e.g. 16x25x1 MERV 11 Furnace Filter)' },
+        unitFit: { type: 'STRING', description: 'Equipment or model it fits' },
+        qtyOnHand: { type: 'INTEGER', description: 'Current stock quantity on hand (default 1)' },
+        qtyMinPar: { type: 'INTEGER', description: 'Minimum reorder threshold (default 1)' },
+        location: { type: 'STRING', description: 'Storage location (e.g. Utility Room > Shelf B)' },
+        vendor: { type: 'STRING', description: 'Preferred store/vendor (e.g. Canadian Tire, Costco, Amazon)' },
+        targetPriceCad: { type: 'NUMBER', description: 'Target price in CAD' },
+        barcode: { type: 'STRING', description: 'Optional UPC/barcode' }
+      },
+      required: ['name']
+    }
+  },
+  {
+    name: 'update_spare_part',
+    description: 'Update an existing spare part in Spares inventory (name, stock quantity, relative stock change via qtyDelta, min par, location, vendor, price, fit, or barcode).',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        itemId: { type: 'STRING', description: 'Exact ID of the spare part from the current spares list' },
+        name: { type: 'STRING', description: 'Updated part name' },
+        unitFit: { type: 'STRING', description: 'Updated equipment fit' },
+        qtyOnHand: { type: 'INTEGER', description: 'Set exact stock quantity on hand' },
+        qtyDelta: { type: 'INTEGER', description: 'Relative stock change (e.g. 2 to add 2, -1 to subtract 1)' },
+        qtyMinPar: { type: 'INTEGER', description: 'Updated minimum reorder par' },
+        location: { type: 'STRING', description: 'Updated storage location' },
+        vendor: { type: 'STRING', description: 'Updated vendor' },
+        targetPriceCad: { type: 'NUMBER', description: 'Updated target price in CAD' },
+        barcode: { type: 'STRING', description: 'Updated barcode/UPC' }
+      },
+      required: ['itemId']
+    }
+  },
+  {
+    name: 'request_delete_item',
+    description: 'Request user confirmation to permanently delete a maintenance task, spare part, or service log. Does NOT delete immediately; displays a Confirm Delete button to the user.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        collection: {
+          type: 'STRING',
+          enum: ['maintenance_tasks', 'inventory_items', 'task_logs'],
+          description: 'Firestore collection containing the record'
+        },
+        id: { type: 'STRING', description: 'Exact document ID to delete' },
+        reason: { type: 'STRING', description: 'Short explanation shown in the confirmation card' }
+      },
+      required: ['collection', 'id']
+    }
+  }
+];
+
+function buildGeminiSystemPrompt() {
+  const todayStr = toDateStr(new Date());
+  const todayWeekday = parseLocalDate(todayStr).toLocaleDateString('en-CA', { weekday: 'long' });
+
+  const tasksSummary = activeTasks.map(t => {
+    const dueStr = avoidFriSat(t.nextDueDate);
+    const wd = parseLocalDate(dueStr).toLocaleDateString('en-CA', { weekday: 'short' });
+    return {
+      id: t.id,
+      assetName: t.assetName || '',
+      title: t.title || '',
+      intervalDays: t.intervalDays || 30,
+      nextDueDate: `${dueStr} (${wd})`,
+      linkedInventoryId: t.linkedInventoryId || null,
+      memo: t.memo || ''
+    };
+  });
+
+  const sparesSummary = inventoryItems.map(i => ({
+    id: i.id,
+    name: i.name || '',
+    unitFit: i.unitFit || '',
+    qtyOnHand: i.qtyOnHand ?? 0,
+    qtyMinPar: i.qtyMinPar ?? 1,
+    location: i.location || '',
+    vendor: i.vendor || '',
+    targetPriceCad: i.targetPriceCad ?? 0,
+    barcode: i.barcode || ''
+  }));
+
+  const recentLogsSummary = [...maintenanceLogs]
+    .sort((a, b) => new Date(b.completedDate) - new Date(a.completedDate))
+    .slice(0, 15)
+    .map(l => ({
+      id: l.id,
+      taskTitle: l.taskTitle || '',
+      assetName: l.assetName || '',
+      completedDate: toDateStr(l.completedDate),
+      notes: l.notes || ''
+    }));
+
+  return [
+    `You are the built-in Gemini Assistant inside Home Hub (a personal home maintenance & spare parts app).`,
+    `Today is ${todayWeekday}, ${todayStr}.`,
+    `RULES:`,
+    `1. You have full access to make changes directly using your tools. When the user asks to add, update, reschedule, log completion, or adjust stock, execute the tool immediately — do NOT tell them to click buttons manually.`,
+    `2. NO FRIDAY OR SATURDAY TASKS: Nothing may be scheduled on Friday or Saturday. Any due date falling on Friday or Saturday must be pushed to the following Sunday (the tools enforce this automatically too).`,
+    `3. DELETES REQUIRE CONFIRMATION: Never claim a deletion is already complete. Call request_delete_item, which shows a Confirm Delete button to the user, and ask them to tap Confirm Delete.`,
+    `4. You can chain multiple tool calls in one request (for example, create a spare part and then link it to a task, or update multiple tasks at once).`,
+    `5. If a request is genuinely ambiguous between multiple tasks/parts, ask a quick clarifying question before modifying.`,
+    `6. Keep responses concise, friendly, and clear, mentioning exact updated dates with weekday names.`,
+    ``,
+    `CURRENT MAINTENANCE TASKS (${tasksSummary.length}):`,
+    JSON.stringify(tasksSummary),
+    ``,
+    `CURRENT SPARE PARTS (${sparesSummary.length}):`,
+    JSON.stringify(sparesSummary),
+    ``,
+    `RECENT SERVICE LOGS (${recentLogsSummary.length}):`,
+    JSON.stringify(recentLogsSummary)
+  ].join('\n');
+}
+
+async function executeGeminiToolCall(name, args, actionsLog, deleteIds) {
+  const a = args || {};
+
+  if (name === 'create_task') {
+    const assetName = String(a.assetName || '').trim();
+    const title = String(a.title || '').trim();
+    if (!assetName || !title) {
+      return { ok: false, error: 'assetName and title are required.' };
+    }
+    const intervalDays = Math.max(1, parseInt(a.intervalDays, 10) || 30);
+    const rawDue = a.nextDueDate ? toDateStr(a.nextDueDate) : (() => {
+      const d = new Date();
+      d.setDate(d.getDate() + intervalDays);
+      return toDateStr(d);
+    })();
+    const adjustedDue = avoidFriSat(rawDue);
+    const payload = {
+      assetName,
+      title,
+      intervalDays,
+      nextDueDate: `${adjustedDue}T00:00:00.000Z`,
+      linkedInventoryId: a.linkedInventoryId || null,
+      qtyRequired: Math.max(1, parseInt(a.qtyRequired, 10) || 1),
+      memo: String(a.memo || '').trim(),
+      lastCompletedDate: new Date().toISOString()
+    };
+    const docRef = await db.collection('maintenance_tasks').add(payload);
+    const wd = parseLocalDate(adjustedDue).toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    actionsLog.push({ label: `Added task "${title}" (${assetName}) — due ${wd}` });
+    return {
+      ok: true,
+      id: docRef.id,
+      ...payload,
+      nextDueDateFormatted: wd,
+      shiftedFromFriSat: rawDue !== adjustedDue
+    };
+  }
+
+  if (name === 'update_task') {
+    const taskId = String(a.taskId || '').trim();
+    const existing = activeTasks.find(t => t.id === taskId);
+    if (!existing) {
+      return { ok: false, error: `Task ID "${taskId}" not found.` };
+    }
+    const updates = {};
+    let shiftedFromFriSat = false;
+    let formattedDue = null;
+
+    if (a.assetName !== undefined) updates.assetName = String(a.assetName).trim();
+    if (a.title !== undefined) updates.title = String(a.title).trim();
+    if (a.intervalDays !== undefined) updates.intervalDays = Math.max(1, parseInt(a.intervalDays, 10) || 30);
+    if (a.nextDueDate !== undefined) {
+      const rawDue = toDateStr(a.nextDueDate);
+      const adjustedDue = avoidFriSat(rawDue);
+      shiftedFromFriSat = rawDue !== adjustedDue;
+      updates.nextDueDate = `${adjustedDue}T00:00:00.000Z`;
+      formattedDue = parseLocalDate(adjustedDue).toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    }
+    if (a.linkedInventoryId !== undefined) {
+      updates.linkedInventoryId = a.linkedInventoryId ? String(a.linkedInventoryId).trim() : null;
+    }
+    if (a.qtyRequired !== undefined) {
+      updates.qtyRequired = Math.max(1, parseInt(a.qtyRequired, 10) || 1);
+    }
+    if (a.memo !== undefined) updates.memo = String(a.memo).trim();
+
+    if (Object.keys(updates).length === 0) {
+      return { ok: false, error: 'No fields provided to update.' };
+    }
+
+    await db.collection('maintenance_tasks').doc(taskId).update(updates);
+    const labelTitle = updates.title || existing.title;
+    const summaryBits = [];
+    if (formattedDue) summaryBits.push(`due ${formattedDue}`);
+    if (updates.intervalDays !== undefined) summaryBits.push(`every ${updates.intervalDays}d`);
+    if (updates.linkedInventoryId !== undefined) summaryBits.push(updates.linkedInventoryId ? 'linked spare part' : 'unlinked spare part');
+    if (updates.memo !== undefined) summaryBits.push('updated notes');
+    actionsLog.push({
+      label: `Updated "${labelTitle}"${summaryBits.length ? ' (' + summaryBits.join(', ') + ')' : ''}`
+    });
+    return { ok: true, taskId, updates, nextDueDateFormatted: formattedDue, shiftedFromFriSat };
+  }
+
+  if (name === 'complete_task') {
+    const taskId = String(a.taskId || '').trim();
+    const task = activeTasks.find(t => t.id === taskId);
+    if (!task) {
+      return { ok: false, error: `Task ID "${taskId}" not found.` };
+    }
+    const completedDateStr = a.completedDate ? toDateStr(a.completedDate) : toDateStr(new Date());
+    const completedDateISO = `${completedDateStr}T00:00:00.000Z`;
+    const nextDueStr = addDaysAvoidingFriSat(completedDateStr, task.intervalDays || 30);
+    const nextDueISO = `${nextDueStr}T00:00:00.000Z`;
+    const linked = inventoryItems.find(i => i.id === task.linkedInventoryId);
+
+    await db.collection('task_logs').add({
+      taskId: task.id,
+      taskTitle: task.title,
+      assetName: task.assetName,
+      completedDate: completedDateISO,
+      consumedPartName: linked ? linked.name : null,
+      notes: String(a.notes || '').trim(),
+      photoBase64: null
+    });
+
+    await db.collection('maintenance_tasks').doc(task.id).update({
+      lastCompletedDate: completedDateISO,
+      nextDueDate: nextDueISO
+    });
+
+    let newStock = null;
+    if (task.linkedInventoryId) {
+      const itemRef = db.collection('inventory_items').doc(task.linkedInventoryId);
+      await db.runTransaction(async (transaction) => {
+        const itemDoc = await transaction.get(itemRef);
+        if (itemDoc.exists) {
+          const current = itemDoc.data().qtyOnHand || 0;
+          const req = task.qtyRequired || 1;
+          newStock = Math.max(0, current - req);
+          transaction.update(itemRef, { qtyOnHand: newStock });
+        }
+      });
+    }
+
+    const nextWd = parseLocalDate(nextDueStr).toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    actionsLog.push({ label: `Logged "${task.title}" done — next due ${nextWd}` });
+    return {
+      ok: true,
+      taskId: task.id,
+      completedDate: completedDateStr,
+      nextDueDate: nextDueStr,
+      nextDueDateFormatted: nextWd,
+      decrementedPart: linked ? linked.name : null,
+      newStock
+    };
+  }
+
+  if (name === 'create_spare_part') {
+    const partName = String(a.name || '').trim();
+    if (!partName) {
+      return { ok: false, error: 'Part name is required.' };
+    }
+    const payload = {
+      name: partName,
+      unitFit: String(a.unitFit || '').trim(),
+      qtyOnHand: a.qtyOnHand !== undefined ? Math.max(0, parseInt(a.qtyOnHand, 10) || 0) : 1,
+      qtyMinPar: a.qtyMinPar !== undefined ? Math.max(0, parseInt(a.qtyMinPar, 10) || 1) : 1,
+      location: String(a.location || '').trim() || 'Utility Room',
+      vendor: String(a.vendor || '').trim() || 'Local',
+      targetPriceCad: a.targetPriceCad !== undefined ? (parseFloat(a.targetPriceCad) || 0) : 0,
+      barcode: String(a.barcode || '').trim()
+    };
+    const docRef = await db.collection('inventory_items').add(payload);
+    actionsLog.push({ label: `Added spare part "${partName}" (${payload.qtyOnHand} on hand)` });
+    return { ok: true, id: docRef.id, ...payload };
+  }
+
+  if (name === 'update_spare_part') {
+    const itemId = String(a.itemId || '').trim();
+    const existing = inventoryItems.find(i => i.id === itemId);
+    if (!existing) {
+      return { ok: false, error: `Spare part ID "${itemId}" not found.` };
+    }
+    const updates = {};
+    if (a.name !== undefined) updates.name = String(a.name).trim();
+    if (a.unitFit !== undefined) updates.unitFit = String(a.unitFit).trim();
+    if (a.qtyOnHand !== undefined) {
+      updates.qtyOnHand = Math.max(0, parseInt(a.qtyOnHand, 10) || 0);
+    } else if (a.qtyDelta !== undefined) {
+      updates.qtyOnHand = Math.max(0, (existing.qtyOnHand || 0) + (parseInt(a.qtyDelta, 10) || 0));
+    }
+    if (a.qtyMinPar !== undefined) updates.qtyMinPar = Math.max(0, parseInt(a.qtyMinPar, 10) || 1);
+    if (a.location !== undefined) updates.location = String(a.location).trim();
+    if (a.vendor !== undefined) updates.vendor = String(a.vendor).trim();
+    if (a.targetPriceCad !== undefined) updates.targetPriceCad = parseFloat(a.targetPriceCad) || 0;
+    if (a.barcode !== undefined) updates.barcode = String(a.barcode).trim();
+
+    if (Object.keys(updates).length === 0) {
+      return { ok: false, error: 'No fields provided to update.' };
+    }
+
+    await db.collection('inventory_items').doc(itemId).update(updates);
+    const labelName = updates.name || existing.name;
+    const qtyNote = updates.qtyOnHand !== undefined ? ` (stock: ${updates.qtyOnHand})` : '';
+    actionsLog.push({ label: `Updated spare "${labelName}"${qtyNote}` });
+    return { ok: true, itemId, updates };
+  }
+
+  if (name === 'request_delete_item') {
+    const collection = String(a.collection || '').trim();
+    const id = String(a.id || '').trim();
+    const allowed = ['maintenance_tasks', 'inventory_items', 'task_logs'];
+    if (!allowed.includes(collection) || !id) {
+      return { ok: false, error: 'Valid collection and id are required.' };
+    }
+
+    let label = `${collection}/${id}`;
+    if (collection === 'maintenance_tasks') {
+      const t = activeTasks.find(x => x.id === id);
+      if (!t) return { ok: false, error: `Task ID "${id}" not found.` };
+      label = `Task "${t.title}" (${t.assetName || 'General'})`;
+    } else if (collection === 'inventory_items') {
+      const i = inventoryItems.find(x => x.id === id);
+      if (!i) return { ok: false, error: `Spare part ID "${id}" not found.` };
+      label = `Spare Part "${i.name}"`;
+    } else if (collection === 'task_logs') {
+      const l = maintenanceLogs.find(x => x.id === id);
+      if (!l) return { ok: false, error: `Log ID "${id}" not found.` };
+      label = `Service Log "${l.taskTitle}" (${toDateStr(l.completedDate)})`;
+    }
+
+    const delId = `del_${++geminiDeleteCounter}`;
+    geminiPendingDeletes[delId] = {
+      collection,
+      id,
+      label,
+      reason: String(a.reason || '').trim(),
+      status: 'pending'
+    };
+    deleteIds.push(delId);
+    return { ok: true, status: 'awaiting_user_confirmation', label };
+  }
+
+  return { ok: false, error: `Unknown tool "${name}".` };
+}
+
+window.sendGeminiMessage = async function() {
+  if (geminiIsSending) return;
+
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    syncGeminiSettingsUI();
+    document.getElementById('geminiQuickKeyInput')?.focus();
+    return;
+  }
+
+  const input = document.getElementById('geminiPromptInput');
+  const sendBtn = document.getElementById('btnSendGemini');
+  const promptText = (input?.value || '').trim();
+  if (!promptText) return;
+
+  input.value = '';
+  input.style.height = 'auto';
+  geminiIsSending = true;
+  if (sendBtn) sendBtn.disabled = true;
+
+  geminiUiMessages.push({ role: 'user', text: promptText });
+  const loadingIdx = geminiUiMessages.push({ role: 'loading', text: 'Thinking...' }) - 1;
+  renderGeminiMessages();
+
+  // Save rollback checkpoint in case the API call fails
+  const historyCheckpoint = geminiApiHistory.length;
+  geminiApiHistory.push({ role: 'user', parts: [{ text: promptText }] });
+
+  const actionsLog = [];
+  const deleteIds = [];
+  const model = getGeminiModel();
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+  try {
+    let finalText = '';
+
+    for (let step = 0; step < 6; step++) {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: buildGeminiSystemPrompt() }] },
+          contents: geminiApiHistory,
+          tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }]
+        })
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        const errMsg = data?.error?.message || `HTTP ${response.status}`;
+        throw new Error(errMsg);
+      }
+
+      const candidate = data?.candidates?.[0];
+      const modelContent = candidate?.content;
+      if (!modelContent || !Array.isArray(modelContent.parts)) {
+        throw new Error('Gemini returned an empty response.');
+      }
+
+      // Preserve exact candidate.content (including any thoughtSignature on functionCall parts)
+      geminiApiHistory.push(modelContent);
+
+      const functionCalls = modelContent.parts.filter(p => p.functionCall);
+      if (functionCalls.length === 0) {
+        finalText = modelContent.parts
+          .filter(p => typeof p.text === 'string' && !p.thought)
+          .map(p => p.text)
+          .join('\n')
+          .trim();
+        break;
+      }
+
+      geminiUiMessages[loadingIdx].text = 'Updating Home Hub...';
+      renderGeminiMessages();
+
+      const functionResponseParts = [];
+      for (const part of functionCalls) {
+        const fc = part.functionCall;
+        let result;
+        try {
+          result = await executeGeminiToolCall(fc.name, fc.args, actionsLog, deleteIds);
+        } catch (toolErr) {
+          actionsLog.push({ label: `Error running ${fc.name}: ${toolErr.message}`, error: true });
+          result = { ok: false, error: toolErr.message };
+        }
+        const respObj = { name: fc.name, response: result };
+        if (fc.id) respObj.id = fc.id;
+        functionResponseParts.push({ functionResponse: respObj });
+      }
+
+      geminiApiHistory.push({ role: 'user', parts: functionResponseParts });
+    }
+
+    if (!finalText) {
+      finalText = actionsLog.length > 0 ? 'Done! Your updates have been saved.' : 'Done.';
+    }
+
+    geminiUiMessages[loadingIdx] = {
+      role: 'model',
+      text: finalText,
+      actions: actionsLog,
+      deleteIds
+    };
+  } catch (err) {
+    geminiApiHistory.length = historyCheckpoint;
+    geminiUiMessages[loadingIdx] = {
+      role: 'model',
+      text: `Could not reach Gemini (${err.message}). Check your API key or model selection in the Tools tab.`,
+      actions: actionsLog,
+      deleteIds,
+      isError: true
+    };
+  } finally {
+    geminiIsSending = false;
+    if (sendBtn) sendBtn.disabled = false;
+    renderGeminiMessages();
+  }
+};
+
+// Enter to send (Shift+Enter for newline) & auto-grow textarea
+document.getElementById('geminiPromptInput')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    sendGeminiMessage();
+  }
+});
+
+document.getElementById('geminiPromptInput')?.addEventListener('input', (e) => {
+  e.target.style.height = 'auto';
+  e.target.style.height = Math.min(e.target.scrollHeight, 112) + 'px';
+});
+
+// Optional browser voice dictation (shown only if supported)
+(function initGeminiVoice() {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const btn = document.getElementById('btnGeminiVoice');
+  if (!SpeechRec || !btn) return;
+  btn.classList.remove('hidden');
+
+  geminiSpeechRecognition = new SpeechRec();
+  geminiSpeechRecognition.lang = 'en-US';
+  geminiSpeechRecognition.interimResults = false;
+
+  geminiSpeechRecognition.onstart = () => {
+    geminiIsListening = true;
+    btn.classList.add('bg-rose-500/20', 'border-rose-500/50', 'text-rose-400', 'animate-pulse');
+  };
+  geminiSpeechRecognition.onend = () => {
+    geminiIsListening = false;
+    btn.classList.remove('bg-rose-500/20', 'border-rose-500/50', 'text-rose-400', 'animate-pulse');
+  };
+  geminiSpeechRecognition.onresult = (e) => {
+    const transcript = e.results?.[0]?.[0]?.transcript || '';
+    const input = document.getElementById('geminiPromptInput');
+    if (input && transcript) {
+      input.value = (input.value ? input.value + ' ' : '') + transcript;
+      input.focus();
+    }
+  };
+})();
+
+window.toggleGeminiVoiceInput = function() {
+  if (!geminiSpeechRecognition) return;
+  if (geminiIsListening) {
+    geminiSpeechRecognition.stop();
+  } else {
+    try { geminiSpeechRecognition.start(); } catch (_) {}
+  }
+};
+
+// 16. INITIALIZATION
+syncGeminiSettingsUI();
 lucide.createIcons();

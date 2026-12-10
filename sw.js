@@ -1,4 +1,4 @@
-const CACHE_NAME = 'home-maint-v2';
+const CACHE_NAME = 'home-maint-v3';
 const ASSETS = [
   './',
   './index.html',
