@@ -1462,8 +1462,16 @@ document.getElementById('btnSeedData')?.addEventListener('click', async () => {
 // ==========================================
 const GEMINI_KEY_STORAGE = 'homehub_gemini_api_key';
 const GEMINI_MODEL_STORAGE = 'homehub_gemini_model';
+const GEMINI_EXTRA_MODELS_STORAGE = 'homehub_gemini_extra_models';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
-const SUPPORTED_GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-4-hydrogen'];
+const FREE_GEMINI_MODELS = [
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Free — Default)', shortLabel: 'Gemini 3.8 Flash (Free)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Free — Fastest)', shortLabel: 'Gemini 3.5 Flash-Lite (Fastest)' },
+  { id: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Free — Balanced)', shortLabel: 'Gemini 3.6 Flash (Balanced)' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Free — Agentic)', shortLabel: 'Gemini 4 Hydrogen (Agentic)' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview (Free)', shortLabel: 'Gemini 3 Flash Preview' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Free — Legacy)', shortLabel: 'Gemini 2.5 Flash-Lite' }
+];
 const GEMINI_TIMEOUT_MS = 20000;
 const MAX_GEMINI_TOOL_TURNS = 3;
 
@@ -1488,27 +1496,72 @@ function getGeminiApiKey() {
   return isValidHeaderApiKey(cleaned) ? cleaned : '';
 }
 
+function getAllGeminiModels() {
+  let extras = [];
+  try {
+    const parsed = JSON.parse(localStorage.getItem(GEMINI_EXTRA_MODELS_STORAGE) || '[]');
+    if (Array.isArray(parsed)) extras = parsed.filter(m => m && typeof m.id === 'string');
+  } catch (_) {
+    extras = [];
+  }
+  const seen = new Set(FREE_GEMINI_MODELS.map(m => m.id));
+  const merged = [...FREE_GEMINI_MODELS];
+  for (const m of extras) {
+    if (!seen.has(m.id)) {
+      seen.add(m.id);
+      merged.push(m);
+    }
+  }
+  return merged;
+}
+
 function getGeminiModel() {
   const saved = (localStorage.getItem(GEMINI_MODEL_STORAGE) || '').trim();
-  return SUPPORTED_GEMINI_MODELS.includes(saved) ? saved : DEFAULT_GEMINI_MODEL;
+  const all = getAllGeminiModels();
+  return all.some(m => m.id === saved) ? saved : DEFAULT_GEMINI_MODEL;
 }
+
+function renderGeminiModelSelectOptions() {
+  const models = getAllGeminiModels();
+  const currentModel = getGeminiModel();
+
+  const toolsSelect = document.getElementById('geminiModelSelect');
+  if (toolsSelect) {
+    toolsSelect.innerHTML = models
+      .map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label || m.id)}</option>`)
+      .join('');
+    toolsSelect.value = currentModel;
+  }
+
+  const drawerSelect = document.getElementById('geminiDrawerModelSelect');
+  if (drawerSelect) {
+    drawerSelect.innerHTML = models
+      .map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.shortLabel || m.label || m.id)}</option>`)
+      .join('');
+    drawerSelect.value = currentModel;
+  }
+}
+
+window.setGeminiModel = function(modelId) {
+  const cleaned = String(modelId || '').trim();
+  if (!cleaned) return;
+  localStorage.setItem(GEMINI_MODEL_STORAGE, cleaned);
+  syncGeminiSettingsUI();
+};
 
 function syncGeminiSettingsUI() {
   const key = getGeminiApiKey();
-  const model = getGeminiModel();
 
   const keyInput = document.getElementById('geminiApiKeyInput');
-  const modelSelect = document.getElementById('geminiModelSelect');
   const badge = document.getElementById('geminiKeyStatusBadge');
   const clearBtn = document.getElementById('btnClearGeminiKey');
-  const modelLabel = document.getElementById('geminiDrawerModelLabel');
   const setupBanner = document.getElementById('geminiSetupBanner');
 
   if (keyInput && document.activeElement !== keyInput) {
     keyInput.value = key ? '••••••••••••••••' : '';
   }
-  if (modelSelect) modelSelect.value = model;
-  if (modelLabel) modelLabel.innerText = model;
+
+  renderGeminiModelSelectOptions();
 
   if (key) {
     if (badge) {
@@ -1527,6 +1580,61 @@ function syncGeminiSettingsUI() {
   }
 }
 
+window.refreshGeminiModels = async function() {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    alert('Save your Gemini API key first to refresh available models.');
+    return;
+  }
+  const btn = document.getElementById('btnRefreshGeminiModels');
+  const prevText = btn?.innerText || '↻ Refresh list';
+  if (btn) {
+    btn.innerText = 'Refreshing...';
+    btn.disabled = true;
+  }
+
+  const controller = new AbortController();
+  const timerId = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100', {
+      headers: { 'x-goog-api-key': apiKey },
+      signal: controller.signal
+    });
+    const raw = await res.text();
+    const data = raw ? JSON.parse(raw) : {};
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${data?.error?.message || res.statusText}`);
+    }
+
+    const skipPattern = /(tts|image|live|embedding|imagen|veo|transcribe|aqa|robotics|computer-use|carbon|neon|argon|pro-preview)/i;
+    const extras = (data.models || [])
+      .filter(m =>
+        Array.isArray(m.supportedGenerationMethods) &&
+        m.supportedGenerationMethods.includes('generateContent') &&
+        typeof m.name === 'string' &&
+        /^models\/(gemini|gemma)-/i.test(m.name) &&
+        !skipPattern.test(m.name)
+      )
+      .map(m => {
+        const id = m.name.replace(/^models\//, '');
+        const display = m.displayName ? `${m.displayName} (${id})` : id;
+        return { id, label: display, shortLabel: m.displayName || id };
+      });
+
+    localStorage.setItem(GEMINI_EXTRA_MODELS_STORAGE, JSON.stringify(extras));
+    syncGeminiSettingsUI();
+    alert(`Model list updated! ${getAllGeminiModels().length} models available.`);
+  } catch (err) {
+    alert(`Could not refresh models: ${err.message}`);
+  } finally {
+    clearTimeout(timerId);
+    if (btn) {
+      btn.innerText = prevText;
+      btn.disabled = false;
+    }
+  }
+};
+
 window.saveGeminiSettings = function() {
   const keyInput = document.getElementById('geminiApiKeyInput');
   const modelSelect = document.getElementById('geminiModelSelect');
@@ -1540,7 +1648,7 @@ window.saveGeminiSettings = function() {
     }
     localStorage.setItem(GEMINI_KEY_STORAGE, cleanedKey);
   }
-  if (modelSelect?.value && SUPPORTED_GEMINI_MODELS.includes(modelSelect.value)) {
+  if (modelSelect?.value) {
     localStorage.setItem(GEMINI_MODEL_STORAGE, modelSelect.value);
   }
 
@@ -1571,14 +1679,6 @@ window.clearGeminiApiKey = function() {
   localStorage.removeItem(GEMINI_KEY_STORAGE);
   syncGeminiSettingsUI();
 };
-
-document.getElementById('geminiModelSelect')?.addEventListener('change', (e) => {
-  const chosen = e.target.value;
-  if (SUPPORTED_GEMINI_MODELS.includes(chosen)) {
-    localStorage.setItem(GEMINI_MODEL_STORAGE, chosen);
-    syncGeminiSettingsUI();
-  }
-});
 
 window.openGeminiDrawer = function() {
   syncGeminiSettingsUI();
@@ -1660,7 +1760,7 @@ function renderGeminiMessages() {
     return;
   }
 
-  container.innerHTML = geminiUiMessages.map(msg => {
+  container.innerHTML = geminiUiMessages.map((msg, msgIdx) => {
     if (msg.role === 'user') {
       return `
         <div class="flex justify-end">
@@ -1717,12 +1817,33 @@ function renderGeminiMessages() {
         }).join('')}</div>`
       : '';
 
+    const retryHtml = (msg.isError && msg.retryPrompt)
+      ? (() => {
+          const failedModel = msg.failedModel || getGeminiModel();
+          const backups = FREE_GEMINI_MODELS.filter(m => m.id !== failedModel).slice(0, 3);
+          return `
+            <div class="mt-2.5 pt-2 border-t border-rose-500/20 space-y-1.5">
+              <div class="text-[10px] text-slate-400 font-semibold uppercase tracking-wide">Switch free model &amp; retry:</div>
+              <div class="flex flex-wrap gap-1.5">
+                ${backups.map(m => `
+                  <button type="button" onclick="switchGeminiModelAndRetry('${escapeHtml(m.id)}', ${msgIdx})"
+                    class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 border border-slate-600 hover:border-indigo-500 text-[11px] text-slate-200 hover:text-white font-semibold transition active:scale-95">
+                    ${escapeHtml(m.shortLabel)}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        })()
+      : '';
+
     return `
       <div class="flex justify-start">
         <div class="max-w-[90%] bg-slate-900/90 border ${msg.isError ? 'border-rose-500/40 text-rose-300' : 'border-slate-700/80 text-slate-200'} rounded-2xl rounded-bl-md px-3.5 py-2.5 text-xs leading-relaxed">
           ${actionsHtml}
           <div>${formatGeminiText(msg.text)}</div>
           ${deletesHtml}
+          ${retryHtml}
         </div>
       </div>
     `;
@@ -1731,6 +1852,18 @@ function renderGeminiMessages() {
   container.scrollTop = container.scrollHeight;
   lucide.createIcons();
 }
+
+window.switchGeminiModelAndRetry = function(modelId, msgIdx) {
+  const msg = geminiUiMessages[msgIdx];
+  const promptText = msg?.retryPrompt;
+  setGeminiModel(modelId);
+  if (!promptText) return;
+  const input = document.getElementById('geminiPromptInput');
+  if (input) {
+    input.value = promptText;
+    sendGeminiMessage();
+  }
+};
 
 window.confirmGeminiDelete = async function(delId) {
   const entry = geminiPendingDeletes[delId];
@@ -2219,7 +2352,7 @@ async function fetchGeminiWithTimeout(endpoint, apiKey, payload, timeoutMs = GEM
     return data;
   } catch (err) {
     if (err.name === 'AbortError') {
-      const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Try again or switch to Gemini 3.5 Flash-Lite in Tools.`);
+      const timeoutErr = new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Tap a backup free model below or use the model menu above to switch.`);
       timeoutErr.name = 'AbortError';
       throw timeoutErr;
     }
@@ -2256,13 +2389,13 @@ window.sendGeminiMessage = async function() {
   const historyCheckpoint = geminiApiHistory.length;
   const actionsLog = [];
   const deleteIds = [];
+  const model = getGeminiModel();
 
   try {
     // Clean any invalid prior history and append the new user turn
     geminiApiHistory = sanitizeGeminiHistory(geminiApiHistory, false);
     geminiApiHistory.push({ role: 'user', parts: [{ text: promptText }] });
 
-    const model = getGeminiModel();
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     let finalText = '';
 
@@ -2278,11 +2411,15 @@ window.sendGeminiMessage = async function() {
       const requestBody = {
         systemInstruction: { parts: [{ text: systemPromptText }] },
         contents: contentsToSend,
-        generationConfig: {
-          thinkingConfig: { thinkingLevel: 'LOW' }
-        },
         tools: [{ functionDeclarations: GEMINI_TOOL_DECLARATIONS }]
       };
+
+      // thinkingLevel is supported on Gemini 3.x and 4.x models (omit for legacy 2.5 / Gemma models)
+      if (/^gemini-(3|4)/i.test(model)) {
+        requestBody.generationConfig = {
+          thinkingConfig: { thinkingLevel: 'LOW' }
+        };
+      }
 
       if (!allowTools) {
         requestBody.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
@@ -2377,7 +2514,9 @@ window.sendGeminiMessage = async function() {
       text: detail,
       actions: actionsLog,
       deleteIds,
-      isError: true
+      isError: true,
+      retryPrompt: promptText,
+      failedModel: model
     };
   } finally {
     geminiIsSending = false;
@@ -2388,7 +2527,9 @@ window.sendGeminiMessage = async function() {
         text: 'Request did not complete. Please try again.',
         actions: actionsLog,
         deleteIds,
-        isError: true
+        isError: true,
+        retryPrompt: promptText,
+        failedModel: model
       };
     }
     renderGeminiMessages();
